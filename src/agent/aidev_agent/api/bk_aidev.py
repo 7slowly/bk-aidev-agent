@@ -16,52 +16,18 @@ from aidev_agent.config import settings
 
 
 class OpenApiGroup(OperationGroup):
-    memory_schemas = bind_property(
-        Operation, name="memory_schemas", method="GET", path="/openapi/aidev/agents/v1/memory/schemas/"
+    # 独立记忆服务 REST v2 统一子路径代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v2/memory/）
+    memory_v2_get = bind_property(
+        Operation, name="memory_v2_get", method="GET", path="/openapi/aidev/memory/v2/{subpath}"
     )
-    memory_tool = bind_property(
-        Operation, name="memory_tool", method="POST", path="/openapi/aidev/agents/v1/memory/tool/"
+    memory_v2_post = bind_property(
+        Operation, name="memory_v2_post", method="POST", path="/openapi/aidev/memory/v2/{subpath}"
     )
-    complete_memory_round = bind_property(
-        Operation, name="complete_memory_round", method="POST", path="/openapi/aidev/agents/v1/memory/complete_round/"
+    memory_v2_patch = bind_property(
+        Operation, name="memory_v2_patch", method="PATCH", path="/openapi/aidev/memory/v2/{subpath}"
     )
-
-    # 独立记忆服务 REST v2 代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v2/memory/）
-    memory_v2_context = bind_property(
-        Operation, name="memory_v2_context", method="POST", path="/openapi/aidev/memory/v2/context"
-    )
-    memory_v2_catalog_browse = bind_property(
-        Operation, name="memory_v2_catalog_browse", method="POST", path="/openapi/aidev/memory/v2/catalog/browse"
-    )
-    memory_v2_search = bind_property(
-        Operation, name="memory_v2_search", method="POST", path="/openapi/aidev/memory/v2/search"
-    )
-    memory_v2_read_records = bind_property(
-        Operation, name="memory_v2_read_records", method="POST", path="/openapi/aidev/memory/v2/records/read"
-    )
-    memory_v2_create_record = bind_property(
-        Operation, name="memory_v2_create_record", method="POST", path="/openapi/aidev/memory/v2/records"
-    )
-    memory_v2_update_record = bind_property(
-        Operation, name="memory_v2_update_record", method="PATCH", path="/openapi/aidev/memory/v2/records/{memory_id}"
-    )
-    memory_v2_delete_record = bind_property(
-        Operation, name="memory_v2_delete_record", method="DELETE", path="/openapi/aidev/memory/v2/records/{memory_id}"
-    )
-    memory_v2_cite_record = bind_property(
-        Operation,
-        name="memory_v2_cite_record",
-        method="POST",
-        path="/openapi/aidev/memory/v2/records/{memory_id}/cite",
-    )
-    memory_v2_ingest_turn = bind_property(
-        Operation, name="memory_v2_ingest_turn", method="POST", path="/openapi/aidev/memory/v2/sessions/ingest"
-    )
-    memory_v2_flush_session = bind_property(
-        Operation,
-        name="memory_v2_flush_session",
-        method="POST",
-        path="/openapi/aidev/memory/v2/sessions/{session_id}/flush",
+    memory_v2_delete = bind_property(
+        Operation, name="memory_v2_delete", method="DELETE", path="/openapi/aidev/memory/v2/{subpath}"
     )
 
     create_knowledgebase_query = bind_property(

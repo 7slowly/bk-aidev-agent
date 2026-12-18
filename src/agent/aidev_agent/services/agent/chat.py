@@ -78,7 +78,7 @@ from aidev_agent.pydantic_models import (
     SecuritySettings,
 )
 from aidev_agent.services.agent.artifacts import build_artifacts_generated_hook, has_session_pv
-from aidev_agent.services.agent.memory import automatic_personal_memory
+from aidev_agent.services.agent.memory import automatic_memory
 from aidev_agent.services.agent.registry import AgentBuildContext, ChatBuildExtras
 from aidev_agent.services.common_agent import CommonAgentProtocol, CommonQAAgent
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
@@ -1728,8 +1728,8 @@ class ChatCompletionAgent(BaseModel):
         if self.knowledges:
             self.knowledge_query_options.knowledge_items = self.knowledges
         logger.info(f"callbacks: {self.callbacks}")
-        with recording_span("agent.chat.personal_memory.prepare", attributes={"agent.session.code": self.thread_id}):
-            personal_memory_runtime = automatic_personal_memory(
+        with recording_span("agent.chat.memory.prepare", attributes={"agent.session.code": self.thread_id}):
+            memory_runtime = automatic_memory(
                 self.resource_manager,
                 (self.executor_info or {}).get("executor") or "",
                 self.thread_id,
@@ -1748,7 +1748,7 @@ class ChatCompletionAgent(BaseModel):
                 steering_controller=steering_controller,
                 ptc_settings=self.ptc_settings,
                 ptc_session_manager=self._get_ptc_session_manager(),
-                personal_memory_runtime=personal_memory_runtime,
+                memory_runtime=memory_runtime,
                 llm=self.chat_model,
                 non_thinking_llm=self.chat_model_non_thinking or self.chat_model,
                 fast_llm=self.chat_model_fast,

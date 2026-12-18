@@ -9,7 +9,7 @@ from aidev_agent.core.ag_ui.event_builders import build_model_end_payload
 from aidev_agent.core.nodes.model.model_chain import _build_model_chain
 from aidev_agent.core.nodes.model.pydantic_models import ModelChainState, ProcessorContext
 from aidev_agent.core.nodes.model.quality_gate import QualityGate
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime, is_complete_ai_message
+from aidev_agent.core.tools.memory import MemoryRuntime, is_complete_ai_message
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.services.agent.memory import completed_history
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
@@ -64,9 +64,9 @@ def make_chain():
 
 def assert_no_completion(answer):
     manager, provider = MagicMock(), MagicMock()
-    PersonalMemoryRuntime(provider, manager=manager).complete({"messages": [answer]}, {})
+    MemoryRuntime(provider, manager=manager).complete({"messages": [answer]}, {})
     provider.assert_not_called()
-    manager.complete_memory_round.assert_not_called()
+    manager.memory_request.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

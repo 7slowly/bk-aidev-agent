@@ -1,9 +1,9 @@
 import pytest
-from aidev_agent.services.agent import memory
+from aidev_agent.core.tools.memory import clear_memory_cooldowns
 
 
 @pytest.fixture(autouse=True)
-def isolated_memory_policy_cache():
-    memory._policy_suppressed_until.clear()
+def isolated_memory_cooldown_cache():
+    clear_memory_cooldowns()
     yield
-    memory._policy_suppressed_until.clear()
+    clear_memory_cooldowns()
