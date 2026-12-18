@@ -9,12 +9,25 @@ from datetime import datetime, timezone
 
 from langchain_core.messages import HumanMessage
 
+from aidev_agent.config import settings
 from aidev_agent.core.tools.memory import PersonalMemoryRuntime, is_complete_ai_message, message_timestamp
+from aidev_agent.core.tools.memory_v2 import MemoryV2Runtime
 from aidev_agent.utils.message_metadata import is_complete_finish_reason
 from aidev_agent.utils.message_text import strip_think_blocks
 
 logger = logging.getLogger(__name__)
 MEMORY_REQUEST_TIMEOUT = 2
+_V2_REQUIRED_MANAGER_METHODS = (
+    "memory_v2_context",
+    "memory_v2_catalog_browse",
+    "memory_v2_search",
+    "memory_v2_read_records",
+    "memory_v2_create_record",
+    "memory_v2_update_record",
+    "memory_v2_delete_record",
+    "memory_v2_cite_record",
+    "memory_v2_ingest_turn",
+)
 # 用户未获记忆权限或探测失败后，在该时长内不再为同一智能体与用户重复探测；启用结果不缓存。
 POLICY_DISABLED_TTL = 60
 POLICY_FAILURE_TTL = 30
@@ -148,6 +161,19 @@ def automatic_personal_memory(
         return None
     if not manager or not isinstance(username, str) or not username.strip() or not session_id:
         return None
+
+    use_v2 = (memory_settings or {}).get("protocol_version") == "v2" or bool(settings.BKAI_MEMORY_V2_ENABLED)
+    if use_v2:
+        return _build_v2_memory_runtime(
+            manager=manager,
+            username=username,
+            session_id=session_id,
+            history=history,
+            messages=messages,
+            agent_code=agent_code,
+            memory_settings=memory_settings,
+        )
+
     if not all(
         callable(getattr(manager, name, None)) for name in ["memory_schemas", "memory_tool", "complete_memory_round"]
     ):
@@ -197,6 +223,51 @@ def automatic_personal_memory(
         return runtime
     except Exception as error:
         logger.warning("Personal memory unavailable; continuing chat: %s", type(error).__name__)
+        return None
+
+
+def _build_v2_memory_runtime(
+    *,
+    manager,
+    username: str,
+    session_id: str,
+    history,
+    messages,
+    agent_code: str,
+    memory_settings: dict | None,
+) -> MemoryV2Runtime | None:
+    """构建独立记忆服务 v2 运行时；资源管理器未实现 v2 方法或参数非法时安全降级为 None。"""
+    if not all(callable(getattr(manager, name, None)) for name in _V2_REQUIRED_MANAGER_METHODS):
+        return None
+    try:
+        overrides = {
+            field: memory_settings[field]
+            for field in ("max_memories", "max_context_chars")
+            if memory_settings is not None and memory_settings.get(field) is not None
+        }
+        if any(type(value) is not int or value <= 0 for value in overrides.values()):
+            raise ValueError("Memory v2 agent limits must be positive integers")
+        records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
+        snapshot = current_input(records, messages, session_id)
+        context = {
+            "tenant_id": getattr(manager, "tenant_id", "") or "",
+            "username": username,
+            "agent_code": agent_code,
+            "session_id": session_id,
+            "messages": snapshot,
+        }
+        runtime = MemoryV2Runtime(
+            lambda config: context,
+            manager=manager,
+            best_effort=True,
+            request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
+            max_memories=overrides.get("max_memories", 5),
+            max_context_chars=overrides.get("max_context_chars", 4000),
+        )
+        runtime.make_tools()
+        return runtime
+    except Exception as error:
+        logger.warning("Memory v2 runtime unavailable; continuing chat: %s", type(error).__name__)
         return None
 
 

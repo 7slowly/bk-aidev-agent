@@ -81,6 +81,48 @@ class ResourceManagerProtocol(Protocol):
         """提交一轮完整回答的会话快照及其实际引用的记忆 ID（业务返回结构 = 后端 ``data`` 字段）。"""
         ...
 
+    def memory_v2_context(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """拉取独立记忆服务 v2 L0 静态上下文（用户画像与只读目录）。"""
+        ...
+
+    def memory_v2_catalog_browse(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """渐进探索独立记忆服务 v2 三级目录。"""
+        ...
+
+    def memory_v2_search(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """执行独立记忆服务 v2 多桶联合混合检索。"""
+        ...
+
+    def memory_v2_read_records(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """按记忆 ID 批量精读独立记忆服务 v2 完整正文。"""
+        ...
+
+    def memory_v2_create_record(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """向独立记忆服务 v2 写入单条记忆。"""
+        ...
+
+    def memory_v2_update_record(
+        self, memory_id: str, payload: dict, *, username: str, agent_code: str = "", **kwargs
+    ) -> dict:
+        """修订独立记忆服务 v2 指定记忆正文。"""
+        ...
+
+    def memory_v2_delete_record(self, memory_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """遗忘独立记忆服务 v2 指定记忆。"""
+        ...
+
+    def memory_v2_cite_record(self, memory_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """上报独立记忆服务 v2 记忆被真实引用。"""
+        ...
+
+    def memory_v2_ingest_turn(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """增量上报对话轮次至独立记忆服务 v2 提取缓冲。"""
+        ...
+
+    def memory_v2_flush_session(self, session_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """显式冲刷独立记忆服务 v2 会话提取缓冲。"""
+        ...
+
     def create_tool_approval(self, payload: dict, *, username: str | None = None, **kwargs) -> dict:
         """创建工具调用审批单（业务返回结构 = 后端 ``data`` 字段）"""
         ...

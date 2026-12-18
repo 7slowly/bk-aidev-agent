@@ -359,6 +359,190 @@ class BaseResourceManager(abc.ABC):
         headers = self._memory_headers(kwargs.pop("headers", None))
         return self._memory_client(username).api.complete_memory_round(json=payload, headers=headers, **kwargs)["data"]
 
+    @staticmethod
+    def _unwrap_memory_v2_response(response: Any) -> dict:
+        """兼容 Django Ninja 原生字典与平台外层 {result, data} 包装，统一返回业务字典。"""
+        if isinstance(response, dict) and "result" in response and isinstance(response.get("data"), dict):
+            return response["data"]
+        if isinstance(response, dict):
+            return response
+        return {}
+
+    def _memory_v2_call(
+        self,
+        *,
+        operation_name: str,
+        method: str,
+        subpath: str,
+        username: str,
+        agent_code: str = "",
+        payload: dict | None = None,
+        path_params: dict | None = None,
+        **kwargs,
+    ) -> dict:
+        """统一执行独立记忆服务 v2 REST 调用：配置直连基地址时走 httpx，否则经 APIGW JWT 代理。"""
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("Personal memory requires an authenticated username")
+        headers = self._memory_headers(kwargs.pop("headers", None))
+        headers["X-Memory-End-User-Id"] = username.strip()
+        effective_agent = (agent_code or "").strip() or (self.get_agent_code() or "").strip()
+        if effective_agent:
+            headers["X-Bkaidev-Agent"] = effective_agent
+
+        direct_base = str(settings.BKAI_MEMORY_V2_BASE_URL or "").strip().rstrip("/")
+        if direct_base:
+            direct_headers = dict(headers)
+            api_key = str(settings.BKAI_MEMORY_V2_API_KEY or "").strip()
+            if api_key:
+                direct_headers["Authorization"] = f"Bearer {api_key}"
+            tenant_id = getattr(self, "tenant_id", None) or resolve_app_tenant_id()
+            if tenant_id:
+                direct_headers.setdefault(TENANT_HEADER, str(tenant_id))
+            resolved_path = subpath.format(**(path_params or {}))
+            url = f"{direct_base}/{resolved_path.lstrip('/')}"
+            timeout = kwargs.pop("timeout", settings.BKAI_MEMORY_V2_TIMEOUT)
+            resp = httpx.request(
+                method,
+                url,
+                json=payload if method in {"POST", "PUT", "PATCH"} else None,
+                headers=direct_headers,
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            return self._unwrap_memory_v2_response(resp.json())
+
+        call_kwargs = dict(kwargs)
+        call_kwargs["headers"] = headers
+        if path_params:
+            call_kwargs["path_params"] = path_params
+        if payload is not None:
+            call_kwargs["json"] = payload
+        operation = getattr(self._memory_client(username).api, operation_name)
+        return self._unwrap_memory_v2_response(operation(**call_kwargs))
+
+    def memory_v2_context(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """拉取独立记忆服务 v2 L0 静态上下文（用户画像与只读目录）。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_context",
+            method="POST",
+            subpath="context",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_catalog_browse(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """渐进探索独立记忆服务 v2 三级目录。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_catalog_browse",
+            method="POST",
+            subpath="catalog/browse",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_search(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """执行独立记忆服务 v2 多桶联合混合检索。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_search",
+            method="POST",
+            subpath="search",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_read_records(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """按记忆 ID 批量精读独立记忆服务 v2 完整正文。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_read_records",
+            method="POST",
+            subpath="records/read",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_create_record(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """向独立记忆服务 v2 写入单条记忆。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_create_record",
+            method="POST",
+            subpath="records",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_update_record(
+        self, memory_id: str, payload: dict, *, username: str, agent_code: str = "", **kwargs
+    ) -> dict:
+        """修订独立记忆服务 v2 指定记忆正文。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_update_record",
+            method="PATCH",
+            subpath="records/{memory_id}",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            path_params={"memory_id": memory_id},
+            **kwargs,
+        )
+
+    def memory_v2_delete_record(self, memory_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """遗忘独立记忆服务 v2 指定记忆。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_delete_record",
+            method="DELETE",
+            subpath="records/{memory_id}",
+            username=username,
+            agent_code=agent_code,
+            path_params={"memory_id": memory_id},
+            **kwargs,
+        )
+
+    def memory_v2_cite_record(self, memory_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """上报独立记忆服务 v2 记忆被真实引用。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_cite_record",
+            method="POST",
+            subpath="records/{memory_id}/cite",
+            username=username,
+            agent_code=agent_code,
+            path_params={"memory_id": memory_id},
+            **kwargs,
+        )
+
+    def memory_v2_ingest_turn(self, payload: dict, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """增量上报对话轮次至独立记忆服务 v2 提取缓冲。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_ingest_turn",
+            method="POST",
+            subpath="sessions/ingest",
+            username=username,
+            agent_code=agent_code,
+            payload=payload,
+            **kwargs,
+        )
+
+    def memory_v2_flush_session(self, session_id: str, *, username: str, agent_code: str = "", **kwargs) -> dict:
+        """显式冲刷独立记忆服务 v2 会话提取缓冲。"""
+        return self._memory_v2_call(
+            operation_name="memory_v2_flush_session",
+            method="POST",
+            subpath="sessions/{session_id}/flush",
+            username=username,
+            agent_code=agent_code,
+            path_params={"session_id": session_id},
+            **kwargs,
+        )
+
     def create_tool_approval(self, payload: dict, *, username: str | None = None, **kwargs) -> dict:
         """创建工具调用审批单。
 
