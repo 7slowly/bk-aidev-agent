@@ -16,13 +16,12 @@ from aidev_agent.core.nodes.model.utils import has_content_after_think_block, st
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.packages.langchain_core.output_parsers import StructuredOutputToToolMessageParser
 from aidev_agent.pydantic_models import ExecuteKwargs
-from aidev_agent.services.agent import memory as memory_module
 from aidev_agent.services.agent.chat import ChatCompletionAgent
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk
 from langchain_core.tools import StructuredTool
-from tests.services.agent.memory_runtime import personal_memory
+from tests.services.agent.memory_runtime import make_memory_manager
 
 
 class FinishReasonModel(MockChatModel):
@@ -207,73 +206,9 @@ def test_indented_think_literal_is_thinking_exhaustion_and_not_evidence():
 
 @pytest.fixture
 def policy_manager():
-    manager = MagicMock(username="service-account")
-    manager.memory_schemas.return_value = {"enabled": False, "agent_code": "agent-a", "version": "1.0.0"}
+    manager = make_memory_manager()
+    manager.username = "service-account"
     return manager
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    now = [1000.0]
-    monkeypatch.setattr(memory_module.time, "monotonic", lambda: now[0])
-    return now
-
-
-@pytest.mark.parametrize(
-    "configure,ttl",
-    [
-        (lambda manager: None, memory_module.POLICY_DISABLED_TTL),
-        (
-            lambda manager: setattr(manager.memory_schemas, "side_effect", TimeoutError("slow")),
-            memory_module.POLICY_FAILURE_TTL,
-        ),
-    ],
-)
-def test_disabled_or_failed_policy_is_not_probed_again_until_ttl(policy_manager, clock, configure, ttl):
-    configure(policy_manager)
-    for _ in range(3):
-        assert personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-a") is None
-    assert policy_manager.memory_schemas.call_count == 1
-    clock[0] += ttl - 0.001
-    personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-a")
-    assert policy_manager.memory_schemas.call_count == 1
-    clock[0] += 0.002
-    personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-a")
-    assert policy_manager.memory_schemas.call_count == 2
-
-
-def test_policy_suppression_is_scoped_by_tenant_agent_and_user(policy_manager, clock):
-    personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-a")
-    personal_memory(policy_manager, "bob", "s", [], [], agent_code="agent-a")
-    personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-b")
-    other_tenant = MagicMock(tenant_id="tenant-b")
-    other_tenant.memory_schemas.return_value = {"enabled": False}
-    personal_memory(other_tenant, "alice", "s", [], [], agent_code="agent-a")
-    assert policy_manager.memory_schemas.call_count == 3
-    other_tenant.memory_schemas.assert_called_once()
-
-
-def test_enabled_policy_is_probed_every_round(policy_manager, clock):
-    policy_manager.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent-a",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    for _ in range(2):
-        assert personal_memory(policy_manager, "alice", "s", [], [], agent_code="agent-a") is not None
-    assert policy_manager.memory_schemas.call_count == 2
-
-
-def test_policy_cache_stays_bounded(policy_manager, clock, monkeypatch):
-    monkeypatch.setattr(memory_module, "POLICY_CACHE_MAX_ENTRIES", 3)
-    for index in range(5):
-        personal_memory(policy_manager, f"user-{index}", "s", [], [], agent_code="agent-a")
-    assert len(memory_module._policy_suppressed_until) == 3
-    personal_memory(policy_manager, "user-0", "s", [], [], agent_code="agent-a")
-    assert policy_manager.memory_schemas.call_count == 6
 
 
 def recorded_tracking(monkeypatch):
@@ -301,7 +236,7 @@ def test_memory_owner_never_falls_back_to_resource_manager_account(policy_manage
     messages = [HumanMessage(content="Hi", id="u-1")]
     graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
     assert graph.invoke({"messages": messages}, config)["messages"][-1].content == "Hello"
-    policy_manager.memory_schemas.assert_not_called()
+    policy_manager.memory_request.assert_not_called()
     assert seen == [False]
 
 

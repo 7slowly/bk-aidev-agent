@@ -25,7 +25,7 @@ def test_memory_tools_are_directly_available_and_keep_names(monkeypatch, lazy):
     memory = [MemoryTestTool(name=name) for name in ("memory_search", "memory_write", "memory_update")]
     runtime = MagicMock()
     runtime.make_tools.return_value = memory
-    builder = ReActAgentBuilder().enable_personal_memory(runtime).set_enable_ask_user_question_tool(False)
+    builder = ReActAgentBuilder().enable_memory(runtime).set_enable_ask_user_question_tool(False)
     external = [MemoryTestTool(name="memory_search"), MemoryTestTool(name="external")]
     tools, builtin, catalog = builder._prepare_agent_tools(extra_tools=external, langchain_middleware=())
     assert all(any(tool is item for tool in tools) for item in memory)
@@ -46,7 +46,7 @@ def test_model_option_overrides_preserve_memory_source_tracking(mocker, enabled)
         .set_bkai_options(AgentExecutorKwargs(security_settings=SecuritySettings()))
     )
     if enabled:
-        builder.enable_personal_memory(MagicMock())
+        builder.enable_memory(MagicMock())
     builder._prepare_agent_model_node(
         llm=MagicMock(), non_thinking_llm=None, judge_llm=None, tools=[], node_options_kwargs={"token_limit": 4096}
     )

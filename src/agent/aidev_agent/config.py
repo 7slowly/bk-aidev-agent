@@ -214,6 +214,11 @@ BKAI_FAST_LLM = env.str("BKAI_FAST_LLM", None)
 # 是否启用任务完成度评估（None 表示不覆盖平台配置）
 BKAI_ENABLE_JUDGE_RESPONSE = env.bool("BKAI_ENABLE_JUDGE_RESPONSE", None)
 
+# 独立记忆服务 REST v2 调试与超时配置（本地直连或主站集群直连时配置 BASE_URL，缺省走 APIGW）
+BKAI_MEMORY_V2_BASE_URL = env.str("BKAI_MEMORY_V2_BASE_URL", "").strip()
+BKAI_MEMORY_V2_API_KEY = env.str("BKAI_MEMORY_V2_API_KEY", "").strip()
+BKAI_MEMORY_V2_TIMEOUT = env.float("BKAI_MEMORY_V2_TIMEOUT", 5.0)
+
 # Agent 事件配置
 BKAI_EVENT_DATABASE_ENABLED = env.bool("BKAI_EVENT_DATABASE_ENABLED", True)
 

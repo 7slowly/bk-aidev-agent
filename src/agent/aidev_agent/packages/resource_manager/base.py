@@ -335,29 +335,80 @@ class BaseResourceManager(abc.ABC):
             raise ValueError("Personal-memory authorization must come from the resource manager")
         return {key: value for key, value in (headers or {}).items() if key.lower() != "x-bkaidev-user"}
 
-    def memory_schemas(self, *, username: str, agent_code: str, **kwargs) -> dict:
-        """以用户身份获取智能体的个人记忆策略与工具 schema，返回平台 ``data`` 字段。
+    @staticmethod
+    def _unwrap_memory_response(response: Any) -> dict:
+        """兼容 Django Ninja 原生字典与平台外层 {result, data} 包装，统一返回业务字典。"""
+        if isinstance(response, dict) and "result" in response and isinstance(response.get("data"), dict):
+            return response["data"]
+        if isinstance(response, dict):
+            return response
+        return {}
 
-        `agent_code` 为空时抛 `ValueError`；请求头经 `_memory_headers` 清洗，平台请求异常直接抛出。
-        """
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        if not isinstance(agent_code, str) or not agent_code.strip():
-            raise ValueError("Personal memory requires an agent code")
-        return self._memory_client(username).api.memory_schemas(
-            params={"agent_code": agent_code},
-            headers=headers,
-            **kwargs,
-        )["data"]
+    def memory_request(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        username: str,
+        agent_code: str = "",
+        payload: dict | None = None,
+        headers: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """统一执行独立记忆服务 REST v2 调用：配置直连基地址时走 httpx，否则经 APIGW JWT 代理。"""
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("Personal memory requires an authenticated username")
+        normalized_method = method.strip().upper()
+        op_map = {
+            "GET": "memory_v2_get",
+            "POST": "memory_v2_post",
+            "PATCH": "memory_v2_patch",
+            "DELETE": "memory_v2_delete",
+        }
+        if normalized_method not in op_map:
+            raise ValueError(f"Unsupported memory HTTP method: {method}")
 
-    def memory_tool(self, payload: dict, *, username: str, **kwargs) -> dict:
-        """以用户身份调用平台记忆工具接口（写入/更新/检索），返回平台 ``data`` 字段；异常直接抛出。"""
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        return self._memory_client(username).api.memory_tool(json=payload, headers=headers, **kwargs)["data"]
+        clean_headers = self._memory_headers(headers)
+        clean_headers["X-Memory-End-User-Id"] = username.strip()
+        effective_agent = (agent_code or "").strip() or (self.get_agent_code() or "").strip()
+        if effective_agent:
+            clean_headers["X-Bkaidev-Agent"] = effective_agent
+        clean_subpath = subpath.lstrip("/")
+        effective_timeout = settings.BKAI_MEMORY_V2_TIMEOUT if timeout is None else timeout
 
-    def complete_memory_round(self, payload: dict, *, username: str, **kwargs) -> dict:
-        """以用户身份提交一轮完整回答的会话快照与引用记忆 ID，返回平台 ``data`` 字段；异常直接抛出。"""
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        return self._memory_client(username).api.complete_memory_round(json=payload, headers=headers, **kwargs)["data"]
+        direct_base = str(settings.BKAI_MEMORY_V2_BASE_URL or "").strip().rstrip("/")
+        if direct_base:
+            direct_headers = dict(clean_headers)
+            direct_headers["X-Memory-End-User-Id"] = username.strip()
+            api_key = str(settings.BKAI_MEMORY_V2_API_KEY or "").strip()
+            if api_key:
+                direct_headers["Authorization"] = f"Bearer {api_key}"
+            tenant_id = getattr(self, "tenant_id", None) or resolve_app_tenant_id()
+            if tenant_id:
+                direct_headers.setdefault(TENANT_HEADER, str(tenant_id))
+            resp = httpx.request(
+                normalized_method,
+                f"{direct_base}/{clean_subpath}",
+                params=payload if normalized_method == "GET" else None,
+                json=payload if normalized_method in {"POST", "PATCH"} else None,
+                headers=direct_headers,
+                timeout=effective_timeout,
+            )
+            resp.raise_for_status()
+            return self._unwrap_memory_response(resp.json())
+
+        call_kwargs: dict[str, Any] = {
+            "path_params": {"subpath": clean_subpath},
+            "headers": clean_headers,
+            "timeout": effective_timeout,
+        }
+        if payload is not None:
+            if normalized_method == "GET":
+                call_kwargs["params"] = payload
+            elif normalized_method in {"POST", "PATCH"}:
+                call_kwargs["json"] = payload
+        operation = getattr(self._memory_client(username).api, op_map[normalized_method])
+        return self._unwrap_memory_response(operation(**call_kwargs))
 
     def create_tool_approval(self, payload: dict, *, username: str | None = None, **kwargs) -> dict:
         """创建工具调用审批单。

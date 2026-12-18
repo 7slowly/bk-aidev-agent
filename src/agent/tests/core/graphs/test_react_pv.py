@@ -124,7 +124,7 @@ def test_memory_entry_preserves_knowledge_and_model_order(memory_enabled, with_k
 
     builder = ReActAgentBuilder()
     if memory_enabled:
-        builder.enable_personal_memory(SimpleNamespace(prepare=visit("memory"), complete=visit("complete")))
+        builder.enable_memory(SimpleNamespace(prepare=visit("memory"), complete=visit("complete")))
     graph, config = builder._build_graph(
         state_schema=dict,
         callbacks=[],
