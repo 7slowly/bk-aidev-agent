@@ -350,9 +350,7 @@ class MemoryRuntime:
             raise ValueError("reference_timeout must be a positive finite number")
         self.context_provider = context_provider
         self.manager = manager if manager is not None else (None if transport is not None else resource_manager())
-        self.transport: MemoryTransport = (
-            transport if transport is not None else _ManagerMemoryTransport(self.manager)
-        )
+        self.transport: MemoryTransport = transport if transport is not None else _ManagerMemoryTransport(self.manager)
         self.reference_model = reference_model
         self.best_effort = best_effort
         self.request_timeout = request_timeout

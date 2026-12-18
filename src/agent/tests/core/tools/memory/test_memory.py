@@ -281,10 +281,13 @@ def test_failure_cooldown_suppresses_repeated_prepare_and_complete():
     assert len(third["memory"]["profiles"]) == 1
 
 
-@pytest.mark.parametrize("template_format,l0_marker,l1_marker", [
-    ("jinja2", "{{ memory_l0_context }}", "{{ memory_l1_context }}"),
-    ("f-string", "{memory_l0_context}", "{memory_l1_context}"),
-])
+@pytest.mark.parametrize(
+    "template_format,l0_marker,l1_marker",
+    [
+        ("jinja2", "{{ memory_l0_context }}", "{{ memory_l1_context }}"),
+        ("f-string", "{memory_l0_context}", "{memory_l1_context}"),
+    ],
+)
 def test_prompt_middleware_injects_l0_and_l1_and_calls_next(template_format, l0_marker, l1_marker):
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
@@ -419,7 +422,9 @@ def test_base_resource_manager_memory_request_apigw_and_direct_modes(monkeypatch
         manager.memory_request("PUT", "records/1", username="alice")
 
     # 直连模式（BKAI_MEMORY_V2_BASE_URL）
-    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_BASE_URL", "http://mem.internal:8080/api/aidev/memory/v2/memory")
+    monkeypatch.setitem(
+        settings._resolved, "BKAI_MEMORY_V2_BASE_URL", "http://mem.internal:8080/api/aidev/memory/v2/memory"
+    )
     monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_API_KEY", "sk-test")
     resp = MagicMock()
     resp.json.return_value = {"profiles": [], "catalog_text": "direct"}

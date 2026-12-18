@@ -39,10 +39,7 @@ def ingested_messages(manager) -> list[dict]:
     """提取测试中通过 `POST sessions/ingest` 上报的消息列表（规范为 message_id / role / text）。"""
     records = getattr(manager, "ingested_records", None)
     if records is not None:
-        return [
-            {"message_id": item["message_id"], "role": item["role"], "text": item["content"]}
-            for item in records
-        ]
+        return [{"message_id": item["message_id"], "role": item["role"], "text": item["content"]} for item in records]
     result = []
     for call in manager.memory_request.call_args_list:
         args = call.args
