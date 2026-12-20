@@ -19,6 +19,18 @@ def make_memory_manager(*, search_items: list[dict] | None = None, profiles: lis
             return {"profiles": list(profiles or []), "catalog_text": ""}
         if method == "POST" and subpath == "search":
             return {"items": list(search_items or [])}
+        if method == "POST" and subpath == "sessions/rounds":
+            for role in ("user", "assistant"):
+                ingested.append(
+                    {
+                        "username": username,
+                        "agent_code": agent_code,
+                        "session_id": payload["session_id"],
+                        "role": role,
+                        **payload[role],
+                    }
+                )
+            return {"buffered": True}
         if method == "POST" and subpath == "sessions/ingest":
             ingested.append({"username": username, "agent_code": agent_code, **dict(payload or {})})
             return {"buffered": True}
@@ -44,6 +56,10 @@ def ingested_messages(manager) -> list[dict]:
     for call in manager.memory_request.call_args_list:
         args = call.args
         kwargs = call.kwargs
+        if len(args) >= 2 and args[0] == "POST" and args[1] == "sessions/rounds":
+            for role in ("user", "assistant"):
+                item = kwargs["payload"][role]
+                result.append({"message_id": item["message_id"], "role": role, "text": item["content"]})
         if len(args) >= 2 and args[0] == "POST" and args[1] == "sessions/ingest":
             payload = kwargs.get("payload") or {}
             result.append(

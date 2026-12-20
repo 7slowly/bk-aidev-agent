@@ -97,16 +97,27 @@ class InMemoryMemoryTransport:
             return {"nodes": [{"node_id": "n-1", "name": "preferences", "record_count": 1}]}
         if method == "POST" and subpath == "records/read":
             ids = (payload or {}).get("memory_ids") or []
-            return {"items": [self.records[mid] for mid in ids if mid in self.records]}
+            return {
+                "items": [
+                    {
+                        "memory_id": mid,
+                        "content": self.records[mid]["summary"],
+                        "details": self.records[mid].get("details"),
+                    }
+                    for mid in ids
+                    if mid in self.records
+                ]
+            }
         if method == "POST" and subpath == "records":
             new_id = f"mem-new-{len(self.records) + 1}"
             rec = {"memory_id": new_id, **(payload or {})}
             self.records[new_id] = rec
-            return rec
+            return {"record": rec, "action": "ADD", "reason": "", "catalog_rebuild_scheduled": True}
         if method == "PATCH" and subpath.startswith("records/"):
             mid = subpath.split("/", 1)[1]
-            self.records.setdefault(mid, {"memory_id": mid}).update(payload or {})
-            return self.records[mid]
+            new_id = f"{mid}-edited"
+            self.records[new_id] = {**self.records[mid], **(payload or {}), "memory_id": new_id}
+            return self.records[new_id]
         if method == "DELETE" and subpath.startswith("records/"):
             mid = subpath.split("/", 1)[1]
             self.records.pop(mid, None)
@@ -115,6 +126,10 @@ class InMemoryMemoryTransport:
             mid = subpath.split("/")[1]
             self.cited.append(mid)
             return {"cited": True, "memory_id": mid}
+        if method == "POST" and subpath == "sessions/rounds":
+            for role in ("user", "assistant"):
+                self.ingested.append({"session_id": payload["session_id"], "role": role, **payload[role]})
+            return {"buffered": True}
         if method == "POST" and subpath == "sessions/ingest":
             self.ingested.append(dict(payload or {}))
             return {"buffered": True}
@@ -215,12 +230,16 @@ def test_all_six_tools_dispatch_through_transport_seam():
             }
         )
     )
-    mid = created["memory_id"]
+    mid = created["record"]["memory_id"]
     assert transport.records[mid]["visibility_scope"] == "space"
 
     # 5. memory_update
     updated = json.loads(tools["memory_update"].invoke({"memory_id": mid, "summary": "Helm 变更必须先过 dry-run"}))
     assert updated["summary"] == "Helm 变更必须先过 dry-run"
+
+    assert updated["memory_id"] != mid
+    assert updated["details"] == created["record"]["details"]
+    mid = updated["memory_id"]
 
     # 6. memory_forget
     deleted = json.loads(tools["memory_forget"].invoke({"memory_id": mid}))
@@ -256,7 +275,7 @@ def test_prepare_injects_l0_l1_and_enforces_scope_and_budget():
     assert runtime.prepared_context(next_round_state, {}) is None
 
 
-def test_failure_cooldown_suppresses_repeated_prepare_and_complete():
+def test_prefetch_cooldown_does_not_suppress_completed_turns():
     transport = InMemoryMemoryTransport()
     transport.fail_on["context"] = RuntimeError("memory service 503")
     runtime = _make_runtime(transport, failure_cooldown_seconds=60.0)
@@ -272,7 +291,7 @@ def test_failure_cooldown_suppresses_repeated_prepare_and_complete():
     assert len(transport.calls) == 1
 
     runtime.complete({"messages": [HumanMessage(id="u-1", content="Hi"), AIMessage(id="a-1", content="Hello")]}, {})
-    assert len(transport.calls) == 1
+    assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
 
     # 重置冷却后恢复
     clear_memory_cooldowns()
@@ -332,8 +351,10 @@ def test_complete_audits_references_cites_and_ingests_verbatim_round():
         "message_id": "u-1",
         "role": "user",
         "content": "  开发环境怎么配？\n",
-        "auto_flush_inline": False,
     }
+    requests = [call for call in transport.calls if call["subpath"].startswith("sessions/")]
+    assert [call["subpath"] for call in requests] == ["sessions/rounds"]
+    assert requests[0]["payload"]["assistant"]["message_id"] == "a-1"
     assert transport.ingested[1]["role"] == "assistant"
     assert transport.ingested[1]["content"] == "  请使用 Python 3.11 + MySQL 5.7。\n"
     # 确认审计调用清空 callbacks，不向前端流式泄露审计输出
@@ -469,3 +490,72 @@ def test_react_builder_full_graph_runs_prepare_model_and_complete():
     assert transport.cited == ["mem-fact-1"]
     assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
     assert time.monotonic() > 0
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_agent_reads_are_evidence_only_and_adoption_is_counted_once(adopted):
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    read = next(t for t in runtime.make_tools() if t.name == "memory_read")
+    mid = "mem-fact-1"
+    tool_msg = read.invoke({"type": "tool_call", "name": "memory_read", "id": "read1", "args": {"memory_ids": [mid]}})
+    assert transport.calls[-1]["payload"]["count_as_access"] is False
+    assert tool_msg.artifact["memory_hits"][0]["details"] == transport.records[mid]["details"]
+    assert not transport.cited
+    answer = AIMessage(content="答复", additional_kwargs={"memory_references": [mid, mid] if adopted else []})
+    runtime.complete({"messages": [HumanMessage(content="查询"), tool_msg, answer]}, {})
+    assert transport.cited == ([mid] if adopted else [])
+
+
+def test_search_failure_keeps_loaded_profile_and_completed_turn():
+    transport = InMemoryMemoryTransport()
+    transport.fail_on["search"] = TimeoutError()
+    runtime = _make_runtime(transport)
+    state = {"messages": [HumanMessage(content="环境？")]}
+    state.update(runtime.prepare(state, {}))
+    assert state["memory"]["profiles"][0]["memory_id"] == "mem-prof-1"
+    assert not state["memory"]["hits"]
+    state["messages"].append(AIMessage(content="答复"))
+    runtime.complete(state, {})
+    assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
+
+
+def test_explicit_empty_details_are_not_omitted():
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    update = next(t for t in runtime.make_tools() if t.name == "memory_update")
+    update.invoke({"memory_id": "mem-fact-1", "summary": "新内容", "details": ""})
+    assert transport.calls[-1]["payload"]["details"] == ""
+
+
+def test_write_for_selected_agents_passes_targets_to_backend():
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    write = next(tool for tool in runtime.make_tools() if tool.name == "memory_write")
+    write.invoke(
+        {
+            "memory_type": "fact",
+            "summary": "shared fact",
+            "visibility_scope": "agents",
+            "visibility_agent_ids": ["peer-a", "peer-b", "peer-a"],
+        }
+    )
+    assert transport.calls[-1]["payload"]["visibility_agent_ids"] == ["peer-a", "peer-b"]
+
+
+def test_tool_call_replay_keeps_request_identity():
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    write = next(tool for tool in runtime.make_tools() if tool.name == "memory_write")
+    assert "idempotency_key" not in write.args
+    for call_id in ["call-a", "call-a", "call-b"]:
+        write.invoke(
+            {
+                "type": "tool_call",
+                "id": call_id,
+                "name": "memory_write",
+                "args": {"memory_type": "fact", "summary": "project name"},
+            }
+        )
+    first, replay, distinct = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
+    assert first == replay and first != distinct

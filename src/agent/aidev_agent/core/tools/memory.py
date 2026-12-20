@@ -18,7 +18,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -27,6 +27,7 @@ from langchain_core.tools import StructuredTool
 from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel, Field
 
+from aidev_agent.core.tools.memory_client import ManagerMemoryTransport, MemoryClient, MemoryTransport
 from aidev_agent.packages.resource_manager import resource_manager
 from aidev_agent.utils.message_metadata import (
     assistant_source_text,
@@ -66,48 +67,6 @@ __all__ = [
     "is_complete_ai_message",
     "message_timestamp",
 ]
-
-
-@runtime_checkable
-class MemoryTransport(Protocol):
-    """独立记忆服务 REST v2 唯一传输端口（远程自有服务的 Ports & Adapters 接缝）。"""
-
-    def request(
-        self,
-        method: str,
-        subpath: str,
-        *,
-        username: str,
-        agent_code: str = "",
-        payload: dict | None = None,
-        timeout: float | None = None,
-    ) -> dict: ...
-
-
-class _ManagerMemoryTransport:
-    """将 `ResourceManager.memory_request` 适配为 `MemoryTransport` 端口的生产适配器。"""
-
-    def __init__(self, manager: Any):
-        self._manager = manager
-
-    def request(
-        self,
-        method: str,
-        subpath: str,
-        *,
-        username: str,
-        agent_code: str = "",
-        payload: dict | None = None,
-        timeout: float | None = None,
-    ) -> dict:
-        return self._manager.memory_request(
-            method,
-            subpath,
-            username=username,
-            agent_code=agent_code,
-            payload=payload,
-            timeout=timeout,
-        )
 
 
 def clear_memory_cooldowns() -> None:
@@ -237,6 +196,19 @@ class MemoryCatalogBrowseArgs(BaseModel):
     snapshot_id: str | None = Field(default=None, description="上一页返回的目录快照 ID")
 
 
+class MemoryWriteTool(StructuredTool):
+    """复用宿主工具调用标识。该标识不出现在模型可生成的参数中。"""
+
+    def invoke(self, input, config=None, **kwargs):
+        if isinstance(input, dict) and input.get("type") == "tool_call" and input.get("id"):
+            config = dict(config or {})
+            config["configurable"] = {
+                **(config.get("configurable") or {}),
+                "memory_write_call_id": str(input["id"]),
+            }
+        return super().invoke(input, config=config, **kwargs)
+
+
 class MemoryWriteArgs(BaseModel):
     """显式记住用户明确要求保存的长期偏好、关键事实或可复用经验。"""
 
@@ -247,6 +219,9 @@ class MemoryWriteArgs(BaseModel):
     visibility_scope: VisibilityScopeLiteral | None = Field(
         default=None, description="可选可见范围（agent / agents / space）"
     )
+    visibility_agent_ids: list[str] | None = Field(
+        default=None, description="可见范围为 agents 时提供的目标助手编码列表"
+    )
 
 
 class MemoryUpdateArgs(BaseModel):
@@ -254,7 +229,7 @@ class MemoryUpdateArgs(BaseModel):
 
     memory_id: str = Field(..., min_length=1, max_length=128, description="待修订的记忆 ID")
     summary: str = Field(..., min_length=1, max_length=4000, description="修订后的摘要")
-    details: str = Field(default="", max_length=20000, description="修订后的详情")
+    details: str | None = Field(default=None, max_length=20000, description="省略保留原详情，空字符串清空详情")
     conditions: str | None = Field(default=None, max_length=400, description="可选修订后的适用条件")
 
 
@@ -350,7 +325,7 @@ class MemoryRuntime:
             raise ValueError("reference_timeout must be a positive finite number")
         self.context_provider = context_provider
         self.manager = manager if manager is not None else (None if transport is not None else resource_manager())
-        self.transport: MemoryTransport = transport if transport is not None else _ManagerMemoryTransport(self.manager)
+        self.transport: MemoryTransport = transport if transport is not None else ManagerMemoryTransport(self.manager)
         self.reference_model = reference_model
         self.best_effort = best_effort
         self.request_timeout = request_timeout
@@ -362,23 +337,8 @@ class MemoryRuntime:
         self.enable_prefetch_search = enable_prefetch_search
         self.failure_cooldown_seconds = max(0.0, float(failure_cooldown_seconds))
 
-    def _call(
-        self,
-        method: str,
-        subpath: str,
-        *,
-        username: str,
-        agent_code: str,
-        payload: dict | None = None,
-    ) -> dict:
-        return self.transport.request(
-            method,
-            subpath,
-            username=username,
-            agent_code=agent_code,
-            payload=payload,
-            timeout=self.request_timeout,
-        )
+    def _client(self, username: str, agent_code: str) -> MemoryClient:
+        return MemoryClient(self.transport, username, agent_code, self.request_timeout)
 
     def context(self, config: RunnableConfig | None = None) -> tuple[str, dict[str, Any]]:
         """解析宿主注入的认证身份与会话元数据；模型参数无法覆盖或伪造。"""
@@ -417,10 +377,10 @@ class MemoryRuntime:
         """构造 6 个渐进披露与读写工具（`content_and_artifact` 格式，宿主锁定身份）。"""
         del config
 
-        def _run_tool(name: str, action: Callable[[str, str], tuple[Any, dict[str, Any]]], cfg: RunnableConfig):
+        def _run_tool(name: str, action: Callable[[MemoryClient], tuple[Any, dict[str, Any]]], cfg: RunnableConfig):
             try:
                 username, ctx = self.context(cfg)
-                result, artifact = action(username, ctx["agent_code"])
+                result, artifact = action(self._client(username, ctx["agent_code"]))
                 return json.dumps(result, ensure_ascii=False), artifact
             except Exception as exc:  # noqa: BLE001 - best-effort 模式下返回降级文案不中断对话
                 if not self.best_effort:
@@ -435,14 +395,8 @@ class MemoryRuntime:
             top_k: int = 8,
             config: RunnableConfig = None,
         ):
-            def _call(username: str, agent_code: str):
-                payload: dict[str, Any] = {"query": query, "top_k": top_k}
-                if memory_types:
-                    payload["memory_types"] = list(memory_types)
-                if layers:
-                    payload["layers"] = list(layers)
-                resp = self._call("POST", "search", username=username, agent_code=agent_code, payload=payload)
-                hits = _compact_search_items(resp.get("items", []))
+            def _call(client: MemoryClient):
+                hits = _compact_search_items(client.search(query, top_k, memory_types, layers))
                 return {"hits": hits, "total": len(hits)}, {"memory_hits": hits}
 
             return _run_tool("memory_search", _call, config)
@@ -453,14 +407,20 @@ class MemoryRuntime:
             max_bytes: int | None = None,
             config: RunnableConfig = None,
         ):
-            def _call(username: str, agent_code: str):
-                payload: dict[str, Any] = {"memory_ids": list(memory_ids), "include_details": include_details}
-                if max_bytes is not None:
-                    payload["max_bytes"] = max_bytes
-                return (
-                    self._call("POST", "records/read", username=username, agent_code=agent_code, payload=payload),
-                    {},
-                )
+            def _call(client: MemoryClient):
+                response = client.read(memory_ids, include_details, max_bytes)
+                # 从目录直接精读的条目也能被采纳。只把实际返回给模型的内容作为证据。
+                evidence = [
+                    {
+                        "memory_id": item["memory_id"],
+                        "summary": item.get("content") or item.get("summary", ""),
+                        "details": item.get("details") or "",
+                        "conditions": item.get("conditions") or "",
+                    }
+                    for item in response.get("items") or []
+                    if isinstance(item, dict) and item.get("memory_id")
+                ]
+                return response, {"memory_hits": evidence}
 
             return _run_tool("memory_read", _call, config)
 
@@ -473,20 +433,15 @@ class MemoryRuntime:
             snapshot_id: str | None = None,
             config: RunnableConfig = None,
         ):
-            def _call(username: str, agent_code: str):
-                payload: dict[str, Any] = {"page": page, "page_size": page_size}
-                if bucket_type:
-                    payload["bucket_type"] = bucket_type
-                if domain_ids:
-                    payload["domain_ids"] = list(domain_ids)
-                if topic_ids:
-                    payload["topic_ids"] = list(topic_ids)
-                if snapshot_id:
-                    payload["snapshot_id"] = snapshot_id
-                return (
-                    self._call("POST", "catalog/browse", username=username, agent_code=agent_code, payload=payload),
-                    {},
-                )
+            def _call(client: MemoryClient):
+                return client.browse(
+                    page=page,
+                    page_size=page_size,
+                    bucket_type=bucket_type,
+                    domain_ids=domain_ids,
+                    topic_ids=topic_ids,
+                    snapshot_id=snapshot_id,
+                ), {}
 
             return _run_tool("memory_catalog_browse", _call, config)
 
@@ -496,44 +451,42 @@ class MemoryRuntime:
             details: str = "",
             conditions: str = "",
             visibility_scope: VisibilityScopeLiteral | None = None,
+            visibility_agent_ids: list[str] | None = None,
             config: RunnableConfig = None,
         ):
-            def _call(username: str, agent_code: str):
-                payload: dict[str, Any] = {
-                    "memory_type": memory_type,
-                    "summary": summary,
-                    "details": details,
-                    "conditions": conditions,
-                }
-                if visibility_scope:
-                    payload["visibility_scope"] = visibility_scope
-                return self._call("POST", "records", username=username, agent_code=agent_code, payload=payload), {}
+            def _call(client: MemoryClient):
+                call_id = ((config or {}).get("configurable") or {}).get("memory_write_call_id")
+                key = None
+                if call_id:
+                    _, ctx = self.context(config)
+                    key = hashlib.sha256(json.dumps([ctx["session_id"], call_id]).encode()).hexdigest()
+                return client.write(
+                    memory_type,
+                    summary,
+                    details,
+                    conditions,
+                    visibility_scope,
+                    visibility_agent_ids,
+                    idempotency_key=key,
+                ), {}
 
             return _run_tool("memory_write", _call, config)
 
         def invoke_update(
             memory_id: str,
             summary: str,
-            details: str = "",
+            details: str | None = None,
             conditions: str | None = None,
             config: RunnableConfig = None,
         ):
-            def _call(username: str, agent_code: str):
-                payload: dict[str, Any] = {"summary": summary, "details": details}
-                if conditions is not None:
-                    payload["conditions"] = conditions
-                return (
-                    self._call(
-                        "PATCH", f"records/{memory_id}", username=username, agent_code=agent_code, payload=payload
-                    ),
-                    {},
-                )
+            def _call(client: MemoryClient):
+                return client.update(memory_id, summary, details, conditions), {}
 
             return _run_tool("memory_update", _call, config)
 
         def invoke_forget(memory_id: str, config: RunnableConfig = None):
-            def _call(username: str, agent_code: str):
-                return self._call("DELETE", f"records/{memory_id}", username=username, agent_code=agent_code), {}
+            def _call(client: MemoryClient):
+                return client.forget(memory_id), {}
 
             return _run_tool("memory_forget", _call, config)
 
@@ -564,7 +517,7 @@ class MemoryRuntime:
                 args_schema=MemoryCatalogBrowseArgs,
                 response_format="content_and_artifact",
             ),
-            StructuredTool.from_function(
+            MemoryWriteTool.from_function(
                 func=invoke_write,
                 name="memory_write",
                 description="显式保存用户明确要求记住的长期偏好（user_profile）、稳定事实（fact）或排障经验（experience）。",
@@ -590,6 +543,7 @@ class MemoryRuntime:
     def prepare(self, state: dict, config: RunnableConfig) -> dict:
         """开局加载 L0 静态上下文（画像 + 目录）并按需执行 L1 预检索；故障时短窗冷却并安全降级。"""
         empty: dict[str, Any] = {"scope": [], "profiles": [], "catalog_text": "", "hits": []}
+        prepared = empty
         cooldown_key: tuple[str, str, str] | None = None
         try:
             scope, query = self.input_scope(state, config)
@@ -600,14 +554,9 @@ class MemoryRuntime:
             if self.best_effort and self.failure_cooldown_seconds > 0 and _in_cooldown(cooldown_key):
                 return {"memory": empty}
 
-            context_bundle = self._call(
-                "POST",
-                "context",
-                username=username,
-                agent_code=ctx["agent_code"],
-                payload={"max_profiles": self.max_profiles},
-            )
-            prepared: dict[str, Any] = {
+            client = self._client(username, ctx["agent_code"])
+            context_bundle = client.context(self.max_profiles)
+            prepared = {
                 "scope": scope,
                 "profiles": [
                     _compact_record(item)
@@ -618,15 +567,8 @@ class MemoryRuntime:
                 "hits": [],
             }
             if self.enable_prefetch_search and query.strip():
-                search_resp = self._call(
-                    "POST",
-                    "search",
-                    username=username,
-                    agent_code=ctx["agent_code"],
-                    payload={"query": query[: self.max_query_chars], "top_k": self.max_memories},
-                )
                 prepared["hits"] = _compact_search_items(
-                    search_resp.get("items", []),
+                    client.search(query[: self.max_query_chars], self.max_memories),
                     max_memories=self.max_memories,
                     max_context_chars=self.max_context_chars,
                 )
@@ -638,7 +580,7 @@ class MemoryRuntime:
             if cooldown_key is not None and self.failure_cooldown_seconds > 0:
                 _record_cooldown(cooldown_key, self.failure_cooldown_seconds)
             logger.warning("Memory prepare unavailable: %s", type(exc).__name__)
-            return {"memory": empty}
+            return {"memory": prepared}
 
     def prepared_context(self, state: dict, config: RunnableConfig) -> dict[str, Any] | None:
         """返回经本轮作用域校验通过的 L0+L1 预备上下文。"""
@@ -727,15 +669,14 @@ class MemoryRuntime:
             return {}
 
         username, ctx = self.context(config)
-        session_id = ctx["session_id"]
-        agent_code = ctx["agent_code"]
-        cooldown_key = (ctx.get("tenant_id", ""), agent_code, username)
-        if self.best_effort and self.failure_cooldown_seconds > 0 and _in_cooldown(cooldown_key):
-            return {}
-
-        # 1. 引用审计并逐条上报（仅对真实使用的记忆计数续期）
+        client = self._client(username, ctx["agent_code"])
         prepared = self.prepared_context(state, config) or {}
         candidates = list(prepared.get("profiles") or []) + list(prepared.get("hits") or []) + self.round_hits(messages)
+        self._report_adoption(client, answer, candidates)
+        self._ingest_round(client, ctx, messages, answer, answer_text)
+        return {}
+
+    def _report_adoption(self, client: MemoryClient, answer: AIMessage, candidates: list[dict[str, Any]]) -> None:
         cited_ids: list[str] = []
         if candidates:
             try:
@@ -746,13 +687,17 @@ class MemoryRuntime:
                 logger.warning("Memory reference audit unavailable: %s", type(exc).__name__)
         for memory_id in cited_ids:
             try:
-                self._call("POST", f"records/{memory_id}/cite", username=username, agent_code=agent_code)
+                client.cite(memory_id)
             except Exception as exc:  # noqa: BLE001
                 if not self.best_effort:
                     raise
                 logger.warning("Memory cite failed for %s: %s", memory_id, type(exc).__name__)
 
-        # 2. 增量上报本轮用户输入与完整助手回答（后端按 message_id 幂等去重，保留原始正文空白）
+    @staticmethod
+    def _ingest_round(
+        client: MemoryClient, ctx: dict[str, Any], messages: list, answer: AIMessage, answer_text: str
+    ) -> None:
+        session_id = ctx["session_id"]
         # 优先复用 automatic_memory 解析出的规范用户消息（含账本 canonical message_id），
         # 缺失时再回退到 state["messages"] 最后一条 HumanMessage。
         user_msg_id: str | None = None
@@ -782,35 +727,10 @@ class MemoryRuntime:
                     last_human.id or f"u-{hashlib.sha256(f'{session_id}:{user_text}'.encode('utf-8')).hexdigest()[:16]}"
                 )
 
-        if user_text is not None and user_msg_id is not None:
-            self._call(
-                "POST",
-                "sessions/ingest",
-                username=username,
-                agent_code=agent_code,
-                payload={
-                    "session_id": session_id,
-                    "message_id": user_msg_id,
-                    "role": "user",
-                    "content": user_text,
-                    "auto_flush_inline": False,
-                },
-            )
-
         assistant_msg_id = str(
-            answer.id or f"a-{hashlib.sha256(f'{session_id}:{answer_text}'.encode('utf-8')).hexdigest()[:16]}"
+            answer.id or "a-" + hashlib.sha256(json.dumps([session_id, user_msg_id, answer_text]).encode()).hexdigest()
         )
-        self._call(
-            "POST",
-            "sessions/ingest",
-            username=username,
-            agent_code=agent_code,
-            payload={
-                "session_id": session_id,
-                "message_id": assistant_msg_id,
-                "role": "assistant",
-                "content": answer_text,
-                "auto_flush_inline": False,
-            },
-        )
-        return {}
+        if user_text is not None and user_msg_id is not None:
+            client.ingest_round(session_id, user_msg_id, user_text, assistant_msg_id, answer_text)
+        else:
+            client.ingest(session_id, assistant_msg_id, "assistant", answer_text)
