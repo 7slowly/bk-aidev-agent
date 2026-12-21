@@ -153,6 +153,8 @@ def automatic_memory(
             manager=manager,
             best_effort=True,
             request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
+            write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),
+            reference_timeout=float(settings.BKAI_MEMORY_V2_REFERENCE_TIMEOUT),
             max_memories=overrides.get("max_memories", 5),
             max_context_chars=overrides.get("max_context_chars", 4000),
         )

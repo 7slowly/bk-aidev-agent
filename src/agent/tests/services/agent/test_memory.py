@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
+from langchain_core.messages import HumanMessage
+
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.pydantic_models import ExecuteKwargs
 from aidev_agent.services.agent.chat import ChatCompletionAgent
 from aidev_agent.services.agent.memory import automatic_memory, completed_history, session_date
-from langchain_core.messages import HumanMessage
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
@@ -71,6 +72,8 @@ def test_agent_memory_settings_limits_apply_to_prefetch(manager):
         memory_settings={"enabled": True, "max_memories": 2, "max_context_chars": 120},
     )
     assert runtime is not None
+    assert runtime.write_timeout == 15.0
+    assert runtime.reference_timeout == 8.0
     state = {"messages": [HumanMessage(id="u-1", content="Remember my environment")]}
     state.update(runtime.prepare(state, {}))
     assert len(runtime.prepared_hits(state, {})) == 2

@@ -27,7 +27,13 @@ from langchain_core.tools import StructuredTool
 from langchain_openai.chat_models.base import BaseChatOpenAI
 from pydantic import BaseModel, Field
 
-from aidev_agent.core.tools.memory_client import ManagerMemoryTransport, MemoryClient, MemoryTransport
+from aidev_agent.core.tools.memory_client import (
+    ManagerMemoryTransport,
+    MemoryClient,
+    MemoryTransport,
+    extract_validation_error,
+    is_client_http_error,
+)
 from aidev_agent.packages.resource_manager import resource_manager
 from aidev_agent.utils.message_metadata import (
     assistant_source_text,
@@ -180,7 +186,7 @@ class MemoryReadArgs(BaseModel):
 
     memory_ids: list[str] = Field(..., min_length=1, max_length=20, description="待精读的 memory_id 列表")
     include_details: bool = Field(default=True, description="是否返回完整详情 details")
-    max_bytes: int | None = Field(default=None, ge=256, le=65536, description="可选 UTF-8 字节预算上限")
+    max_bytes: int | None = Field(default=None, ge=512, le=65536, description="可选 UTF-8 字节预算上限")
 
 
 class MemoryCatalogBrowseArgs(BaseModel):
@@ -199,14 +205,22 @@ class MemoryCatalogBrowseArgs(BaseModel):
 class MemoryWriteTool(StructuredTool):
     """复用宿主工具调用标识。该标识不出现在模型可生成的参数中。"""
 
-    def invoke(self, input, config=None, **kwargs):
+    @staticmethod
+    def _bind_call_id(input: Any, config: RunnableConfig | None) -> RunnableConfig | None:
         if isinstance(input, dict) and input.get("type") == "tool_call" and input.get("id"):
-            config = dict(config or {})
-            config["configurable"] = {
-                **(config.get("configurable") or {}),
+            merged = dict(config or {})
+            merged["configurable"] = {
+                **(merged.get("configurable") or {}),
                 "memory_write_call_id": str(input["id"]),
             }
-        return super().invoke(input, config=config, **kwargs)
+            return merged
+        return config
+
+    def invoke(self, input, config=None, **kwargs):
+        return super().invoke(input, config=self._bind_call_id(input, config), **kwargs)
+
+    async def ainvoke(self, input, config=None, **kwargs):
+        return await super().ainvoke(input, config=self._bind_call_id(input, config), **kwargs)
 
 
 class MemoryWriteArgs(BaseModel):
@@ -215,7 +229,11 @@ class MemoryWriteArgs(BaseModel):
     memory_type: MemoryTypeLiteral = Field(..., description="记忆类型（user_profile / fact / experience）")
     summary: str = Field(..., min_length=1, max_length=4000, description="精炼结论或事实摘要")
     details: str = Field(default="", max_length=20000, description="可选详细说明或背景步骤")
-    conditions: str = Field(default="", max_length=400, description="可选适用条件（experience 类型建议填写）")
+    conditions: str = Field(
+        default="",
+        max_length=400,
+        description="可选适用条件；仅 memory_type='experience' 允许填写，user_profile 与 fact 必须留空",
+    )
     visibility_scope: VisibilityScopeLiteral | None = Field(
         default=None, description="可选可见范围（agent / agents / space）"
     )
@@ -230,7 +248,11 @@ class MemoryUpdateArgs(BaseModel):
     memory_id: str = Field(..., min_length=1, max_length=128, description="待修订的记忆 ID")
     summary: str = Field(..., min_length=1, max_length=4000, description="修订后的摘要")
     details: str | None = Field(default=None, max_length=20000, description="省略保留原详情，空字符串清空详情")
-    conditions: str | None = Field(default=None, max_length=400, description="可选修订后的适用条件")
+    conditions: str | None = Field(
+        default=None,
+        max_length=400,
+        description="可选修订后的适用条件；仅 experience 类型记忆允许填写",
+    )
 
 
 class MemoryForgetArgs(BaseModel):
@@ -309,7 +331,8 @@ class MemoryRuntime:
         reference_model: Any = None,
         best_effort: bool = True,
         request_timeout: float = 5.0,
-        reference_timeout: float = 2.0,
+        write_timeout: float | None = 15.0,
+        reference_timeout: float = 8.0,
         max_profiles: int = 12,
         max_memories: int = 5,
         max_context_chars: int = 4000,
@@ -317,19 +340,21 @@ class MemoryRuntime:
         enable_prefetch_search: bool = True,
         failure_cooldown_seconds: float = FAILURE_COOLDOWN_SECONDS,
     ):
-        if (
-            type(reference_timeout) not in (int, float)
-            or not math.isfinite(reference_timeout)
-            or reference_timeout <= 0
+        for name, val in (
+            ("request_timeout", request_timeout),
+            ("reference_timeout", reference_timeout),
+            *([] if write_timeout is None else [("write_timeout", write_timeout)]),
         ):
-            raise ValueError("reference_timeout must be a positive finite number")
+            if type(val) not in (int, float) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} must be a positive finite number")
         self.context_provider = context_provider
         self.manager = manager if manager is not None else (None if transport is not None else resource_manager())
         self.transport: MemoryTransport = transport if transport is not None else ManagerMemoryTransport(self.manager)
         self.reference_model = reference_model
         self.best_effort = best_effort
-        self.request_timeout = request_timeout
-        self.reference_timeout = reference_timeout
+        self.request_timeout = float(request_timeout)
+        self.write_timeout = self.request_timeout if write_timeout is None else float(write_timeout)
+        self.reference_timeout = float(reference_timeout)
         self.max_profiles = max(1, int(max_profiles))
         self.max_memories = max(1, int(max_memories))
         self.max_context_chars = max(1, int(max_context_chars))
@@ -338,7 +363,13 @@ class MemoryRuntime:
         self.failure_cooldown_seconds = max(0.0, float(failure_cooldown_seconds))
 
     def _client(self, username: str, agent_code: str) -> MemoryClient:
-        return MemoryClient(self.transport, username, agent_code, self.request_timeout)
+        return MemoryClient(
+            self.transport,
+            username,
+            agent_code,
+            self.request_timeout,
+            write_timeout=self.write_timeout,
+        )
 
     def context(self, config: RunnableConfig | None = None) -> tuple[str, dict[str, Any]]:
         """解析宿主注入的认证身份与会话元数据；模型参数无法覆盖或伪造。"""
@@ -385,6 +416,10 @@ class MemoryRuntime:
             except Exception as exc:  # noqa: BLE001 - best-effort 模式下返回降级文案不中断对话
                 if not self.best_effort:
                     raise
+                validation_msg = extract_validation_error(exc)
+                if validation_msg:
+                    logger.warning("Personal-memory tool %s rejected invalid input: %s", name, type(exc).__name__)
+                    return f"Personal memory ({name}) input invalid: {validation_msg}", {}
                 logger.warning("Personal-memory tool %s unavailable: %s", name, type(exc).__name__)
                 return f"Personal memory ({name}) is temporarily unavailable.", {}
 
@@ -461,12 +496,12 @@ class MemoryRuntime:
                     _, ctx = self.context(config)
                     key = hashlib.sha256(json.dumps([ctx["session_id"], call_id]).encode()).hexdigest()
                 return client.write(
-                    memory_type,
-                    summary,
-                    details,
-                    conditions,
-                    visibility_scope,
-                    visibility_agent_ids,
+                    memory_type=memory_type,
+                    summary=summary,
+                    details=details,
+                    conditions=conditions,
+                    visibility_scope=visibility_scope,
+                    visibility_agent_ids=visibility_agent_ids,
                     idempotency_key=key,
                 ), {}
 
@@ -480,7 +515,7 @@ class MemoryRuntime:
             config: RunnableConfig = None,
         ):
             def _call(client: MemoryClient):
-                return client.update(memory_id, summary, details, conditions), {}
+                return client.update(memory_id, summary=summary, details=details, conditions=conditions), {}
 
             return _run_tool("memory_update", _call, config)
 
@@ -692,6 +727,9 @@ class MemoryRuntime:
                 if not self.best_effort:
                     raise
                 logger.warning("Memory cite failed for %s: %s", memory_id, type(exc).__name__)
+                if not is_client_http_error(exc):
+                    # 传输级故障或 5xx/429 时立即熔断剩余 cite，避免 N × timeout 同步尾延迟拖垮回复。
+                    break
 
     @staticmethod
     def _ingest_round(

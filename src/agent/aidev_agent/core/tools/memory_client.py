@@ -5,6 +5,44 @@ from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
 
+class MemoryValidationError(ValueError):
+    """记忆请求参数违反接口契约（4xx 客户端校验错误，不属于远端服务不可用）。"""
+
+
+def _response_status_code(exc: Exception) -> int | None:
+    response = getattr(exc, "response", None)
+    code = getattr(response, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def extract_validation_error(exc: Exception) -> str | None:
+    """识别输入校验错误并提取脱敏后的简短原因，供模型自纠错而非误报服务不可用。"""
+    if isinstance(exc, MemoryValidationError):
+        return str(exc)[:200]
+    code = _response_status_code(exc)
+    if code not in (400, 422):
+        return None
+    response = getattr(exc, "response", None)
+    detail = ""
+    if response is not None and callable(getattr(response, "json", None)):
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                raw = body.get("message") or body.get("detail") or ""
+                detail = raw if isinstance(raw, str) else str(raw)
+        except Exception:  # noqa: BLE001 - 非 JSON 错误体回落到状态码提示
+            detail = ""
+    return (detail.strip() or f"HTTP {code} validation error")[:200]
+
+
+def is_client_http_error(exc: Exception) -> bool:
+    """区分单条记录级 4xx 错误与 429/5xx/网络超时等传输级故障。"""
+    if isinstance(exc, MemoryValidationError):
+        return True
+    code = _response_status_code(exc)
+    return code is not None and 400 <= code < 500 and code != 429
+
+
 @runtime_checkable
 class MemoryTransport(Protocol):
     """独立记忆服务 REST v2 唯一传输端口（远程自有服务的 Ports & Adapters 接缝）。"""
@@ -53,15 +91,27 @@ class MemoryClient:
     username: str
     agent_code: str
     timeout: float
+    write_timeout: float | None = None
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+    @property
+    def _effective_write_timeout(self) -> float:
+        return self.timeout if self.write_timeout is None else self.write_timeout
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict:
         return self.transport.request(
             method,
             path,
             username=self.username,
             agent_code=self.agent_code,
             payload=payload,
-            timeout=self.timeout,
+            timeout=self.timeout if timeout is None else timeout,
         )
 
     def context(self, max_profiles: int) -> dict:
@@ -110,15 +160,17 @@ class MemoryClient:
 
     def write(
         self,
+        *,
         memory_type: str,
         summary: str,
-        details: str,
-        conditions: str,
-        visibility_scope: str | None,
+        details: str = "",
+        conditions: str = "",
+        visibility_scope: str | None = None,
         visibility_agent_ids: list[str] | None = None,
-        *,
         idempotency_key: str | None = None,
     ) -> dict:
+        if conditions.strip() and memory_type != "experience":
+            raise MemoryValidationError("conditions（适用条件）仅允许用于 experience 类型记忆")
         payload: dict[str, Any] = {
             "idempotency_key": idempotency_key or uuid4().hex,
             "memory_type": memory_type,
@@ -130,15 +182,22 @@ class MemoryClient:
             payload["visibility_scope"] = visibility_scope
         if visibility_scope == "agents" and visibility_agent_ids:
             payload["visibility_agent_ids"] = list(dict.fromkeys(visibility_agent_ids))
-        return self._request("POST", "records", payload)
+        return self._request("POST", "records", payload, timeout=self._effective_write_timeout)
 
-    def update(self, memory_id: str, summary: str, details: str | None, conditions: str | None) -> dict:
-        payload = {"summary": summary}
+    def update(
+        self,
+        memory_id: str,
+        *,
+        summary: str,
+        details: str | None = None,
+        conditions: str | None = None,
+    ) -> dict:
+        payload: dict[str, Any] = {"summary": summary}
         if details is not None:
             payload["details"] = details
         if conditions is not None:
             payload["conditions"] = conditions
-        return self._request("PATCH", f"records/{memory_id}", payload)
+        return self._request("PATCH", f"records/{memory_id}", payload, timeout=self._effective_write_timeout)
 
     def forget(self, memory_id: str) -> dict:
         return self._request("DELETE", f"records/{memory_id}")

@@ -2,28 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from pydantic import ValidationError
+
 from aidev_agent.config import settings
 from aidev_agent.core.graphs.react.graph import ReActAgentBuilder
 from aidev_agent.core.graphs.react.memory_middleware import MemoryPromptMiddleware
 from aidev_agent.core.tools.memory import (
     TOOL_NAMES,
+    MemoryReadArgs,
     MemoryRuntime,
     MemoryTransport,
     audit_model,
     clear_memory_cooldowns,
     is_complete_ai_message,
 )
+from aidev_agent.core.tools.memory_client import MemoryValidationError
 from aidev_agent.packages.resource_manager.base import BaseResourceManager
 from aidev_agent.pydantic_models import AgentExecutorKwargs, SecuritySettings
-from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 
 class InMemoryMemoryTransport:
@@ -159,6 +164,7 @@ def _make_runtime(
     max_memories: int = 5,
     max_context_chars: int = 4000,
     failure_cooldown_seconds: float = 30.0,
+    **extra,
 ) -> MemoryRuntime:
     base_ctx = {
         "tenant_id": "t-1",
@@ -178,6 +184,7 @@ def _make_runtime(
         max_memories=max_memories,
         max_context_chars=max_context_chars,
         failure_cooldown_seconds=failure_cooldown_seconds,
+        **extra,
     )
 
 
@@ -559,3 +566,101 @@ def test_tool_call_replay_keeps_request_identity():
         )
     first, replay, distinct = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
     assert first == replay and first != distinct
+
+
+def test_async_tool_call_replay_keeps_request_identity():
+    """异步 LangGraph ainvoke 同样须保留 tool_call.id 派生的幂等键。"""
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    write = next(tool for tool in runtime.make_tools() if tool.name == "memory_write")
+
+    async def _run():
+        for call_id in ["async-call-a", "async-call-a", "async-call-b"]:
+            await write.ainvoke(
+                {
+                    "type": "tool_call",
+                    "id": call_id,
+                    "name": "memory_write",
+                    "args": {"memory_type": "fact", "summary": "async fact"},
+                }
+            )
+
+    asyncio.run(_run())
+    first, replay, distinct = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
+    assert first == replay and first != distinct
+
+
+def test_read_write_timeouts_are_split_and_validated():
+    """读写超时独立分档：查询沿用 request_timeout，写入/更新使用 write_timeout。"""
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport, request_timeout=4.0, write_timeout=18.0)
+    assert runtime.reference_timeout == 8.0
+
+    tools = {t.name: t for t in runtime.make_tools()}
+    tools["memory_search"].invoke({"query": "env"})
+    tools["memory_write"].invoke({"memory_type": "fact", "summary": "split timeout"})
+    tools["memory_update"].invoke({"memory_id": "mem-fact-1", "summary": "updated"})
+
+    by_subpath = {c["subpath"]: c["timeout"] for c in transport.calls}
+    assert by_subpath["search"] == 4.0
+    assert by_subpath["records"] == 18.0
+    assert by_subpath["records/mem-fact-1"] == 18.0
+
+    with pytest.raises(ValueError, match="write_timeout"):
+        _make_runtime(transport, write_timeout=0)
+
+
+def test_validation_error_surfaces_actionable_hint_distinct_from_outage():
+    """客户端参数校验失败（本地快速失败或 400/422）不误报服务不可用。"""
+    transport = InMemoryMemoryTransport()
+    strict_runtime = _make_runtime(transport, best_effort=False)
+    strict_write = next(t for t in strict_runtime.make_tools() if t.name == "memory_write")
+    with pytest.raises(MemoryValidationError, match="experience"):
+        strict_write.invoke({"memory_type": "fact", "summary": "bad", "conditions": "仅限 prod"})
+    assert not transport.calls
+
+    runtime = _make_runtime(transport, best_effort=True)
+    write = next(t for t in runtime.make_tools() if t.name == "memory_write")
+    hint = write.invoke({"memory_type": "fact", "summary": "bad", "conditions": "仅限 prod"})
+    assert "input invalid" in hint and "experience" in hint
+    assert not transport.calls
+
+    # 后端 422 也应透出可自纠错的提示，而 503 仍归类为暂时不可用
+    err_422 = RuntimeError("unprocessable")
+    err_422.response = SimpleNamespace(status_code=422, json=lambda: {"message": "summary 超长"})
+    transport.fail_on["records"] = err_422
+    hint_422 = write.invoke({"memory_type": "fact", "summary": "ok"})
+    assert "input invalid" in hint_422 and "summary 超长" in hint_422
+
+    err_503 = RuntimeError("upstream unavailable")
+    err_503.response = SimpleNamespace(status_code=503, json=lambda: {"message": "down"})
+    transport.fail_on["records"] = err_503
+    outage_msg = write.invoke({"memory_type": "fact", "summary": "ok"})
+    assert "temporarily unavailable" in outage_msg
+
+
+def test_memory_read_args_max_bytes_floor_aligned_with_backend():
+    with pytest.raises(ValidationError):
+        MemoryReadArgs(memory_ids=["m1"], max_bytes=256)
+    assert MemoryReadArgs(memory_ids=["m1"], max_bytes=512).max_bytes == 512
+
+
+def test_report_adoption_short_circuits_on_transport_outage_but_skips_404():
+    """cite 遇到传输故障或 5xx 时立即熔断后续上报；单条 404 不影响其余记录上报。"""
+    transport = InMemoryMemoryTransport()
+    transport.fail_on["records/m-1/cite"] = TimeoutError("upstream timeout")
+    runtime = _make_runtime(transport, best_effort=True)
+    answer = AIMessage(content="答复", additional_kwargs={"memory_references": ["m-1", "m-2", "m-3"]})
+    candidates = [{"memory_id": mid, "summary": mid} for mid in ("m-1", "m-2", "m-3")]
+    runtime._report_adoption(runtime._client("alice", "helper"), answer, candidates)
+    cite_paths = [c["subpath"] for c in transport.calls if c["subpath"].endswith("/cite")]
+    assert cite_paths == ["records/m-1/cite"]
+
+    # 单条 404 仅跳过自身，继续上报其余被采纳记忆
+    transport2 = InMemoryMemoryTransport()
+    err_404 = RuntimeError("not found")
+    err_404.response = SimpleNamespace(status_code=404)
+    transport2.fail_on["records/m-1/cite"] = err_404
+    runtime2 = _make_runtime(transport2, best_effort=True)
+    runtime2._report_adoption(runtime2._client("alice", "helper"), answer, candidates)
+    assert transport2.cited == ["m-2", "m-3"]
