@@ -298,16 +298,16 @@ class ReActAgentBuilder:
     def enable_memory(self, runtime: MemoryRuntime) -> "ReActAgentBuilder":
         """启用自动记忆：注入使用宿主请求上下文的 `MemoryRuntime`。
 
-        构建时会追加记忆工具并在图末尾增加 `memory_complete` 结算节点；运行时未配置引用审计模型时
-        `build()` 按 `fast_llm -> non_thinking_llm -> llm` 推导绑定，不原地修改共享 `runtime`。
-        返回 self 以支持链式调用。
+        构建时会追加记忆工具并在图末尾增加 `memory_complete` 结算节点；仅当 `runtime.enable_reference_audit`
+        为 True 且未配置引用审计模型时，`build()` 按 `fast_llm -> non_thinking_llm -> llm` 推导绑定，
+        不原地修改共享 `runtime`。返回 self 以支持链式调用。
         """
         self._memory_runtime = runtime
         return self
 
     def _resolve_memory_reference_model(self) -> Any:
-        """解析本次图构建使用的记忆引用审计模型（不原地改写共享 MemoryRuntime）。"""
-        if self._memory_runtime is None:
+        """解析本次图构建使用的记忆引用审计模型（仅开启引用审计时解析，不原地改写共享 MemoryRuntime）。"""
+        if self._memory_runtime is None or not getattr(self._memory_runtime, "enable_reference_audit", False):
             return None
         explicit = getattr(self._memory_runtime, "reference_model", None)
         if explicit is not None:
@@ -1501,7 +1501,11 @@ class ReActAgentBuilder:
                 update = runtime.prepare(state, config)
                 return {**state, **update} if state_schema is dict else update
 
-            if memory_reference_model is not None and getattr(runtime, "reference_model", None) is None:
+            if (
+                getattr(runtime, "enable_reference_audit", False)
+                and memory_reference_model is not None
+                and getattr(runtime, "reference_model", None) is None
+            ):
 
                 def complete_memory(state, config: RunnableConfig):
                     return runtime.complete(state, config, reference_model=memory_reference_model)

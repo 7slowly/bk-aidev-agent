@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import pytest
 from langchain_core.messages import HumanMessage
 
+from aidev_agent.config import settings
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.pydantic_models import ExecuteKwargs
 from aidev_agent.services.agent.chat import ChatCompletionAgent
@@ -194,3 +195,61 @@ def test_completed_history_and_session_date_filtering():
     restored = completed_history(history, "session-1")
     assert [item["role"] for item in restored] == ["user", "assistant"]
     assert restored[1]["text"] == "Completed answer"
+
+
+def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkeypatch):
+    """默认关闭引用审计，缺省回退至全局配置，显式 memory_settings 优先覆盖。"""
+    # 默认配置为 False
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT", False)
+    default_runtime = automatic_memory(
+        manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
+    )
+    assert default_runtime is not None
+    assert default_runtime.enable_reference_audit is False
+
+    # memory_settings 显式开启覆盖全局 False
+    explicit_on = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "enable_reference_audit": True},
+    )
+    assert explicit_on is not None
+    assert explicit_on.enable_reference_audit is True
+
+    # 全局配置为 True 或布尔字符串时，缺省继承为 True，但显式 False 可强制关闭
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT", "yes")
+    inherited_on = automatic_memory(
+        manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
+    )
+    assert inherited_on is not None
+    assert inherited_on.enable_reference_audit is True
+
+    explicit_off = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "enable_reference_audit": False},
+    )
+    assert explicit_off is not None
+    assert explicit_off.enable_reference_audit is False
+
+    # 非法布尔值安全降级返回 None
+    assert (
+        automatic_memory(
+            manager,
+            "alice",
+            "s",
+            [],
+            [],
+            agent_code="agent-a",
+            memory_settings={"enabled": True, "enable_reference_audit": "not-a-bool"},
+        )
+        is None
+    )

@@ -170,6 +170,7 @@ def _make_runtime(
     *,
     ctx: dict | None = None,
     reference_model=None,
+    enable_reference_audit: bool = False,
     cooldown: FailureCooldown | None = None,
     best_effort: bool = True,
     max_memories: int = 5,
@@ -190,6 +191,7 @@ def _make_runtime(
         lambda config: dict(base_ctx),
         transport=transport,
         reference_model=reference_model,
+        enable_reference_audit=enable_reference_audit,
         cooldown=cooldown,
         best_effort=best_effort,
         max_memories=max_memories,
@@ -569,7 +571,7 @@ def test_complete_audits_references_cites_and_ingests_verbatim_round():
     auditor = MagicMock()
     auditor.with_config.return_value = auditor
     auditor.invoke.return_value = AIMessage(content='{"memory_ids": ["mem-fact-1"]}')
-    runtime = _make_runtime(transport, reference_model=auditor)
+    runtime = _make_runtime(transport, reference_model=auditor, enable_reference_audit=True)
 
     user_msg = HumanMessage(id="u-1", content="  开发环境怎么配？\n")
     state = {"messages": [user_msg]}
@@ -598,11 +600,43 @@ def test_complete_audits_references_cites_and_ingests_verbatim_round():
     assert [item["memory_id"] for item in audit_payload["memories"]] == ["mem-fact-1"]
 
 
+def test_default_runtime_skips_reference_audit_and_still_ingests_round():
+    """默认关闭每轮引用审计：即使存在 L1 命中与工具证据，也零额外 LLM 与 /cite 调用，并照常摄取对话轮次。"""
+    transport = InMemoryMemoryTransport()
+    auditor = MagicMock()
+    auditor.invoke.return_value = AIMessage(content='{"memory_ids": ["mem-fact-1"]}')
+    runtime = _make_runtime(transport, reference_model=auditor)
+    assert runtime.enable_reference_audit is False
+
+    state = {"messages": [HumanMessage(id="u-1", content="开发环境怎么配？")]}
+    state.update(runtime.prepare(state, {}))
+    assert len(state["memory"]["hits"]) == 1
+
+    tool_msg = ToolMessage(
+        content="hit",
+        tool_call_id="c-1",
+        artifact={"memory_hits": [{"memory_id": "mem-fact-1", "summary": "Python 3.11"}]},
+    )
+    answer = AIMessage(
+        id="a-1",
+        content="请使用 Python 3.11 + MySQL 5.7。",
+        additional_kwargs={"memory_references": ["mem-fact-1"]},
+    )
+    state["messages"].extend([tool_msg, answer])
+
+    runtime.complete(state, {}, reference_model=auditor)
+
+    auditor.invoke.assert_not_called()
+    assert transport.cited == []
+    assert [c for c in transport.calls if c["subpath"].endswith("/cite")] == []
+    assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
+
+
 def test_l0_profiles_alone_never_trigger_reference_model_audit():
     transport = InMemoryMemoryTransport()
     transport.records.clear()  # 无 L1 检索命中，仅保留 L0 profiles
     auditor = MagicMock()
-    runtime = _make_runtime(transport, reference_model=auditor)
+    runtime = _make_runtime(transport, reference_model=auditor, enable_reference_audit=True)
 
     state = {"messages": [HumanMessage(id="u-1", content="打个招呼")]}
     state.update(runtime.prepare(state, {}))
@@ -818,7 +852,7 @@ def test_memory_client_rejects_malicious_memory_ids_across_endpoints(bad_id):
 
 def test_react_builder_full_graph_does_not_mutate_runtime_and_prefers_fast_llm():
     transport = InMemoryMemoryTransport()
-    runtime = _make_runtime(transport)
+    runtime = _make_runtime(transport, enable_reference_audit=True)
     main_llm = ScriptedChatModel(
         responses=[
             AIMessage(
@@ -859,10 +893,55 @@ def test_react_builder_full_graph_does_not_mutate_runtime_and_prefers_fast_llm()
     assert runtime.reference_model is None
 
 
+def test_react_builder_default_memory_skips_reference_model_resolution_and_audit():
+    """默认关闭引用审计时，图构建不解析审计模型，也不额外调用 fast_llm 或 /cite。"""
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    main_llm = ScriptedChatModel(responses=[AIMessage(id="ans-1", content="已按你的偏好准备完毕。")])
+    fast_llm = MagicMock()
+    non_thinking_llm = MagicMock()
+
+    builder = (
+        ReActAgentBuilder()
+        .set_llm(main_llm)
+        .set_non_thinking_llm(non_thinking_llm)
+        .set_bkai_options(
+            AgentExecutorKwargs(memory_runtime=runtime, fast_llm=fast_llm, security_settings=SecuritySettings())
+        )
+        .set_enable_ask_user_question_tool(False)
+    )
+    assert builder._resolve_memory_reference_model() is None
+    graph, config = builder.build()
+
+    result = graph.invoke({"messages": [HumanMessage(id="q-1", content="按我的环境偏好配置")]}, config)
+    assert "准备完毕" in result["messages"][-1].content
+    fast_llm.invoke.assert_not_called()
+    non_thinking_llm.invoke.assert_not_called()
+    assert transport.cited == []
+    assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
+
+
+def test_memory_read_count_as_access_matches_reference_audit_mode():
+    """默认关闭审计时 memory_read 传 count_as_access=True；开启审计时传 False 避免双重计数。"""
+    transport_default = InMemoryMemoryTransport()
+    default_runtime = _make_runtime(transport_default)
+    read_default = next(t for t in default_runtime.make_tools() if t.name == "memory_read")
+    read_default.invoke({"memory_ids": ["mem-fact-1"]})
+    assert transport_default.calls[-1]["subpath"] == "records/read"
+    assert transport_default.calls[-1]["payload"]["count_as_access"] is True
+
+    transport_opt_in = InMemoryMemoryTransport()
+    opt_in_runtime = _make_runtime(transport_opt_in, enable_reference_audit=True)
+    read_opt_in = next(t for t in opt_in_runtime.make_tools() if t.name == "memory_read")
+    read_opt_in.invoke({"memory_ids": ["mem-fact-1"]})
+    assert transport_opt_in.calls[-1]["subpath"] == "records/read"
+    assert transport_opt_in.calls[-1]["payload"]["count_as_access"] is False
+
+
 @pytest.mark.parametrize("adopted", [False, True])
 def test_agent_reads_are_evidence_only_and_adoption_is_counted_once(adopted):
     transport = InMemoryMemoryTransport()
-    runtime = _make_runtime(transport)
+    runtime = _make_runtime(transport, enable_reference_audit=True)
     read = next(t for t in runtime.make_tools() if t.name == "memory_read")
     mid = "mem-fact-1"
     tool_msg = read.invoke({"type": "tool_call", "name": "memory_read", "id": "read1", "args": {"memory_ids": [mid]}})
@@ -1037,7 +1116,7 @@ def test_complete_cite_short_circuits_on_transport_outage_but_skips_404():
 
     transport = InMemoryMemoryTransport()
     transport.fail_on["records/m-1/cite"] = TimeoutError("upstream timeout")
-    runtime = _make_runtime(transport, best_effort=True)
+    runtime = _make_runtime(transport, best_effort=True, enable_reference_audit=True)
     runtime.complete({"messages": messages}, {})
     cite_paths = [c["subpath"] for c in transport.calls if c["subpath"].endswith("/cite")]
     assert cite_paths == ["records/m-1/cite"]
@@ -1047,6 +1126,6 @@ def test_complete_cite_short_circuits_on_transport_outage_but_skips_404():
     err_404 = RuntimeError("not found")
     err_404.response = SimpleNamespace(status_code=404)
     transport2.fail_on["records/m-1/cite"] = err_404
-    runtime2 = _make_runtime(transport2, best_effort=True)
+    runtime2 = _make_runtime(transport2, best_effort=True, enable_reference_audit=True)
     runtime2.complete({"messages": messages}, {})
     assert transport2.cited == ["m-2", "m-3"]

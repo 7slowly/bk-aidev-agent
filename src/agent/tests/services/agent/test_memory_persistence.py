@@ -649,7 +649,15 @@ def test_source_text_preserves_user_evidence_and_guides_reference_audit(memory_m
         id="answer", content="Final rendered answer", response_metadata={"source_text": "  Original source  "}
     )
     tool = ToolMessage(content="hit", tool_call_id="call", artifact={"memory_hits": [{"memory_id": "used"}]})
-    runtime = personal_memory(memory_manager, "alice", "s", [], [user], agent_code="agent-a")
+    runtime = personal_memory(
+        memory_manager,
+        "alice",
+        "s",
+        [],
+        [user],
+        agent_code="agent-a",
+        memory_settings={"enable_reference_audit": True},
+    )
     runtime.reference_model = MagicMock()
     runtime.reference_model.invoke.return_value = AIMessage(content='{"memory_ids":["used"]}')
     runtime.complete({"messages": [user, tool, answer]}, {})

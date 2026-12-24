@@ -1,6 +1,7 @@
 import runpy
 
 import pytest
+
 from aidev_agent import config
 from aidev_agent.config import BKAI_AGENT_QUEUE_METRIC, BKAI_EVENT_DATABASE_ENABLED, settings
 
@@ -74,3 +75,26 @@ def test_metrics_task_ttl_environment_override_and_minimum(monkeypatch, value, e
 
     module = runpy.run_path(config.__file__)
     assert module[name] == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, False),
+        ("true", True),
+        ("True", True),
+        ("1", True),
+        ("yes", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+    ],
+)
+def test_memory_reference_audit_environment_default_and_override(monkeypatch, value, expected):
+    name = "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT"
+    monkeypatch.delenv(name, raising=False)
+    if value is not None:
+        monkeypatch.setenv(name, value)
+
+    module = runpy.run_path(config.__file__)
+    assert module[name] is expected

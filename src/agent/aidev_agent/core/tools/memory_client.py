@@ -162,13 +162,20 @@ class MemoryClient:
             payload["layers"] = list(layers)
         return self._request("POST", "search", payload).get("items") or []
 
-    def read(self, memory_ids: list[str], include_details: bool, max_bytes: int | None) -> dict[str, Any]:
+    def read(
+        self,
+        memory_ids: list[str],
+        include_details: bool,
+        max_bytes: int | None,
+        *,
+        count_as_access: bool = True,
+    ) -> dict[str, Any]:
         clean_ids = [_validate_memory_id(mid) for mid in memory_ids]
-        # Agent 在完成回答后单独上报采纳。其他客户端继续使用服务端默认值。
+        # 未开启引用审计时由精读直接计入访问（count_as_access=True）；开启审计时置为 False 避免与 cite 重复计数
         payload: dict[str, Any] = {
             "memory_ids": clean_ids,
             "include_details": include_details,
-            "count_as_access": False,
+            "count_as_access": bool(count_as_access),
         }
         if max_bytes is not None:
             payload["max_bytes"] = max_bytes

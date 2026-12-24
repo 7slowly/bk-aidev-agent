@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
+from typing import Any
 
 from langchain_core.messages import HumanMessage
 
@@ -119,6 +120,21 @@ def session_date(history) -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def _resolve_bool_setting(value: Any, *, default: bool = False) -> bool:
+    """将布尔配置项（含环境变量/配置字符串形态）安全规范化为 bool。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "y", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "n", "off", ""}:
+            return False
+    raise ValueError(f"Invalid boolean memory setting: {value!r}")
+
+
 def automatic_memory(
     manager,
     username: str,
@@ -153,6 +169,13 @@ def automatic_memory(
         if any(type(value) is not int or value <= 0 for value in overrides.values()):
             raise ValueError("Memory agent limits must be positive integers")
 
+        raw_enable_audit = (
+            memory_settings.get("enable_reference_audit")
+            if memory_settings is not None and memory_settings.get("enable_reference_audit") is not None
+            else settings.BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT
+        )
+        enable_reference_audit = _resolve_bool_setting(raw_enable_audit, default=False)
+
         records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
         snapshot = current_input(records, messages, session_id)
         context = {
@@ -165,6 +188,7 @@ def automatic_memory(
         return MemoryRuntime(
             lambda config: context,
             transport=manager,
+            enable_reference_audit=enable_reference_audit,
             best_effort=True,
             request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
             write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),
