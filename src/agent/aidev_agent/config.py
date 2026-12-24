@@ -5,6 +5,11 @@ from typing import Optional
 
 import environs
 
+try:
+    from django.conf import settings as _default_django_settings
+except ImportError:
+    _default_django_settings = None
+
 
 class SettingEnvVariables(enum.Enum):
     APP_CODE = "BKPAAS_APP_ID"
@@ -101,7 +106,9 @@ def update_django_settings(django_settings=None):
     将当前的 settings 配置 更新到 Django 的 settings
     """
     if django_settings is None:
-        from django.conf import settings as django_settings  # noqa
+        if _default_django_settings is None:
+            raise ModuleNotFoundError("No module named 'django'")
+        django_settings = _default_django_settings
     for attr, value in settings._resolved.items():
         setattr(django_settings, attr, value)
 
@@ -214,12 +221,10 @@ BKAI_FAST_LLM = env.str("BKAI_FAST_LLM", None)
 # 是否启用任务完成度评估（None 表示不覆盖平台配置）
 BKAI_ENABLE_JUDGE_RESPONSE = env.bool("BKAI_ENABLE_JUDGE_RESPONSE", None)
 
-# 独立记忆服务 REST v2 调试与超时配置（本地直连或主站集群直连时配置 BASE_URL，缺省走 APIGW）
-BKAI_MEMORY_V2_BASE_URL = env.str("BKAI_MEMORY_V2_BASE_URL", "").strip()
-BKAI_MEMORY_V2_API_KEY = env.str("BKAI_MEMORY_V2_API_KEY", "").strip()
+# 独立记忆服务 REST v2 超时配置（统一经 APIGW JWT 代理调用）
 BKAI_MEMORY_V2_TIMEOUT = env.float("BKAI_MEMORY_V2_TIMEOUT", 5.0)
 BKAI_MEMORY_V2_WRITE_TIMEOUT = env.float("BKAI_MEMORY_V2_WRITE_TIMEOUT", 15.0)
-BKAI_MEMORY_V2_REFERENCE_TIMEOUT = env.float("BKAI_MEMORY_V2_REFERENCE_TIMEOUT", 8.0)
+BKAI_MEMORY_V2_REFERENCE_TIMEOUT = env.float("BKAI_MEMORY_V2_REFERENCE_TIMEOUT", 2.0)
 
 # Agent 事件配置
 BKAI_EVENT_DATABASE_ENABLED = env.bool("BKAI_EVENT_DATABASE_ENABLED", True)

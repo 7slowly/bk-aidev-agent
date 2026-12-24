@@ -9,7 +9,14 @@ from datetime import datetime, timezone
 from langchain_core.messages import HumanMessage
 
 from aidev_agent.config import settings
-from aidev_agent.core.tools.memory import MemoryRuntime, message_timestamp
+from aidev_agent.core.tools.memory import (
+    MAX_MEMORIES_LIMIT,
+    MAX_PROFILES_LIMIT,
+    MAX_QUERY_CHARS_LIMIT,
+    MemoryRuntime,
+    extract_message_text,
+    message_timestamp,
+)
 from aidev_agent.utils.message_metadata import is_complete_finish_reason
 from aidev_agent.utils.message_text import strip_think_blocks
 
@@ -69,7 +76,7 @@ def completed_history(history, session_id: str) -> list[dict]:
 
 
 def current_input(history, messages, session_id) -> list[dict]:
-    """只取本轮最后一条用户输入；优先按 ID 回查宿主原文。"""
+    """只取本轮最后一条用户输入；优先按 ID 回查宿主原文，兼容多模态文本提取。"""
     current = next((message for message in reversed(messages) if isinstance(message, HumanMessage)), None)
     if current is None:
         return (
@@ -87,9 +94,10 @@ def current_input(history, messages, session_id) -> list[dict]:
         }
         if current.id and str(current.id) in ids:
             return completed_history([record], session_id)
-    if not current.id or not isinstance(current.content, str):
+    text = extract_message_text(current.content)
+    if not current.id or not text:
         return []
-    item = {"message_id": current.id, "role": "user", "text": current.content, "complete": True}
+    item = {"message_id": current.id, "role": "user", "text": text, "complete": True}
     stamp = (
         message_timestamp(current.response_metadata.get("source_timestamp"))
         or history_timestamp(current.response_metadata)
@@ -121,7 +129,7 @@ def automatic_memory(
     agent_code: str = "",
     memory_settings: dict | None = None,
 ) -> MemoryRuntime | None:
-    """为标准 SDK 对话入口自动构建记忆运行时；配置未开启或传输接缝缺失时静默降级为 None。"""
+    """为标准 SDK 对话入口自动构建记忆运行时；未开启、无权限或传输接缝缺失时直接返回 None（零工具暴露）。"""
     if not (memory_settings or {}).get("enabled", False):
         return None
     if not isinstance(agent_code, str) or not agent_code.strip():
@@ -130,36 +138,42 @@ def automatic_memory(
         return None
     if not callable(getattr(manager, "memory_request", None)):
         return None
+    clean_username = username.strip()
     try:
+        # 入口权限预检：宿主明确判定用户无记忆权限时直接返回 None，零工具注入、零图节点、零额外 RTT
+        enabled_check = getattr(manager, "memory_enabled_for_user", None)
+        if callable(enabled_check) and not enabled_check(clean_username):
+            return None
+
         overrides = {
             field: memory_settings[field]
-            for field in ("max_memories", "max_context_chars")
+            for field in ("max_memories", "max_profiles", "max_context_chars", "max_query_chars")
             if memory_settings is not None and memory_settings.get(field) is not None
         }
         if any(type(value) is not int or value <= 0 for value in overrides.values()):
             raise ValueError("Memory agent limits must be positive integers")
+
         records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
         snapshot = current_input(records, messages, session_id)
         context = {
             "tenant_id": str(getattr(manager, "tenant_id", "") or "").strip(),
-            "username": username.strip(),
+            "username": clean_username,
             "agent_code": agent_code.strip(),
             "session_id": str(session_id).strip(),
-            "session_date": session_date(records),
             "messages": snapshot,
         }
-        runtime = MemoryRuntime(
+        return MemoryRuntime(
             lambda config: context,
-            manager=manager,
+            transport=manager,
             best_effort=True,
             request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
             write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),
             reference_timeout=float(settings.BKAI_MEMORY_V2_REFERENCE_TIMEOUT),
-            max_memories=overrides.get("max_memories", 5),
+            max_memories=min(overrides.get("max_memories", 5), MAX_MEMORIES_LIMIT),
+            max_profiles=min(overrides.get("max_profiles", 12), MAX_PROFILES_LIMIT),
             max_context_chars=overrides.get("max_context_chars", 4000),
+            max_query_chars=min(overrides.get("max_query_chars", MAX_QUERY_CHARS_LIMIT), MAX_QUERY_CHARS_LIMIT),
         )
-        runtime.make_tools()
-        return runtime
     except Exception as error:  # noqa: BLE001 - 任何配置或装配异常均记录告警并降级普通对话
         logger.warning("Memory runtime unavailable; continuing chat: %s", type(error).__name__)
         return None

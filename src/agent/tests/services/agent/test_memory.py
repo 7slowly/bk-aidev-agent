@@ -26,6 +26,7 @@ def manager():
                     "summary": f"fact-{i}",
                 },
                 "composite_score": 0.9 - i * 0.05,
+                "has_details": False,
                 "source_label": "[来自本智能体]",
             }
             for i in range(6)
@@ -38,6 +39,39 @@ def test_disabled_or_missing_settings_returns_none(manager, settings):
     runtime = automatic_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=settings)
     assert runtime is None
     manager.memory_request.assert_not_called()
+
+
+def test_unprivileged_user_returns_none_with_zero_tools_and_zero_rtt():
+    unprivileged = make_memory_manager(enabled_for_user=False)
+    runtime = automatic_memory(
+        unprivileged,
+        "bob",
+        "s",
+        [],
+        [HumanMessage(id="u-1", content="Hello")],
+        agent_code="agent-a",
+        memory_settings={"enabled": True},
+    )
+    assert runtime is None
+    unprivileged.memory_enabled_for_user.assert_called_once_with("bob")
+    unprivileged.memory_request.assert_not_called()
+
+    # 端到端通过 ChatCompletionAgent 确认零记忆工具与零记忆图节点注入
+    agent = ChatCompletionAgent(
+        memory_agent_code="agent-a",
+        chat_model=MockChatModel(responses=["No memory."]),
+        resource_manager=unprivileged,
+        executor_info={"executor": "bob"},
+        thread_id="session-denied",
+        agent_info={"memory_settings": {"enabled": True}},
+    )
+    messages = [HumanMessage(id="u-1", content="Hello")]
+    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
+    node_names = set(graph.get_graph().nodes.keys())
+    assert "memory_prepare" not in node_names
+    assert "memory_complete" not in node_names
+    assert graph.invoke({"messages": messages}, config)["messages"][-1].content == "No memory."
+    unprivileged.memory_request.assert_not_called()
 
 
 def test_missing_transport_seam_or_identity_returns_none():
@@ -54,6 +88,8 @@ def test_missing_transport_seam_or_identity_returns_none():
     [
         {"enabled": True, "max_memories": 0},
         {"enabled": True, "max_memories": True},
+        {"enabled": True, "max_profiles": 0},
+        {"enabled": True, "max_query_chars": -10},
         {"enabled": True, "max_context_chars": -1},
     ],
 )
@@ -61,7 +97,7 @@ def test_invalid_agent_limits_degrade_to_none(manager, bad_settings):
     assert automatic_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=bad_settings) is None
 
 
-def test_agent_memory_settings_limits_apply_to_prefetch(manager):
+def test_agent_memory_settings_limits_apply_and_clamp_to_backend_schema(manager):
     runtime = automatic_memory(
         manager,
         "alice",
@@ -69,14 +105,40 @@ def test_agent_memory_settings_limits_apply_to_prefetch(manager):
         [],
         [HumanMessage(id="u-1", content="Remember my environment")],
         agent_code="agent-a",
-        memory_settings={"enabled": True, "max_memories": 2, "max_context_chars": 120},
+        memory_settings={
+            "enabled": True,
+            "max_memories": 2,
+            "max_profiles": 999,
+            "max_query_chars": 9999,
+            "max_context_chars": 120,
+        },
     )
     assert runtime is not None
     assert runtime.write_timeout == 15.0
-    assert runtime.reference_timeout == 8.0
+    assert runtime.reference_timeout == 2.0
+    assert runtime.max_memories == 2
+    assert runtime.max_profiles == 50
+    assert runtime.max_query_chars == 2000
+    _, ctx = runtime.context({})
+    assert "session_date" not in ctx
     state = {"messages": [HumanMessage(id="u-1", content="Remember my environment")]}
     state.update(runtime.prepare(state, {}))
-    assert len(runtime.prepared_hits(state, {})) == 2
+    prepared = runtime.prepared_context(state, {})
+    assert prepared is not None
+    assert len(prepared["hits"]) == 2
+
+    # 超出服务端上限的 max_memories 也会被限幅到 50
+    clamped = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "max_memories": 500},
+    )
+    assert clamped is not None
+    assert clamped.max_memories == 50
 
 
 def test_chat_completion_agent_wires_memory_end_to_end_and_degrades_on_failure(manager):

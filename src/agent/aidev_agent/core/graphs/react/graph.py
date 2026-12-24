@@ -299,10 +299,20 @@ class ReActAgentBuilder:
         """启用自动记忆：注入使用宿主请求上下文的 `MemoryRuntime`。
 
         构建时会追加记忆工具并在图末尾增加 `memory_complete` 结算节点；运行时未配置引用审计模型时
-        `build()` 默认复用主 llm。返回 self 以支持链式调用。
+        `build()` 按 `fast_llm -> non_thinking_llm -> llm` 推导绑定，不原地修改共享 `runtime`。
+        返回 self 以支持链式调用。
         """
         self._memory_runtime = runtime
         return self
+
+    def _resolve_memory_reference_model(self) -> Any:
+        """解析本次图构建使用的记忆引用审计模型（不原地改写共享 MemoryRuntime）。"""
+        if self._memory_runtime is None:
+            return None
+        explicit = getattr(self._memory_runtime, "reference_model", None)
+        if explicit is not None:
+            return explicit
+        return self._fast_llm or self._non_thinking_llm or self._llm
 
     def set_llm(self, llm: BaseChatModel) -> "ReActAgentBuilder":
         self._llm = llm
@@ -1452,6 +1462,7 @@ class ReActAgentBuilder:
         pv_node=None,
         tools: "List[BaseTool] | None" = None,
         hook_runner: HookRunner | None = None,
+        memory_reference_model: Any = None,
     ) -> Tuple["Runnable", RunnableConfig]:
         """构建 LangGraph 图。
 
@@ -1484,13 +1495,21 @@ class ReActAgentBuilder:
 
         end_node = END
         if self._memory_runtime is not None:
+            runtime = self._memory_runtime
 
             def prepare_memory(state, config: RunnableConfig):
-                update = self._memory_runtime.prepare(state, config)
+                update = runtime.prepare(state, config)
                 return {**state, **update} if state_schema is dict else update
 
+            if memory_reference_model is not None and getattr(runtime, "reference_model", None) is None:
+
+                def complete_memory(state, config: RunnableConfig):
+                    return runtime.complete(state, config, reference_model=memory_reference_model)
+            else:
+                complete_memory = runtime.complete
+
             graph.add_node("memory_prepare", prepare_memory)
-            graph.add_node("memory_complete", self._memory_runtime.complete)
+            graph.add_node("memory_complete", complete_memory)
             graph.add_edge("memory_complete", END)
             end_node = "memory_complete"
 
@@ -1522,9 +1541,7 @@ class ReActAgentBuilder:
             graph.add_edge("model", "steer")
             graph.add_conditional_edges(
                 "steer",
-                lambda state: (
-                    self._should_continue(state) if isinstance(state["messages"][-1], AIMessage) else "model"
-                ),
+                lambda state: self._should_continue(state) if isinstance(state["messages"][-1], AIMessage) else "model",
                 {"model": "model", "pv_node": "pv_node" if tool_node else end_node, "end": end_node},
             )
         graph.add_node("model", model_node)
@@ -1574,8 +1591,7 @@ class ReActAgentBuilder:
         """构建并返回 compiled graph 与 runnable config。"""
         if self._llm is None:
             raise ValueError("ReActAgentBuilder 构建失败：缺少 llm，请先调用 set_llm(...) 或 set_bkai_options(...)")
-        if self._memory_runtime is not None and self._memory_runtime.reference_model is None:
-            self._memory_runtime.reference_model = self._llm
+        memory_reference_model = self._resolve_memory_reference_model()
         callbacks = list(self._callbacks or [])
         non_thinking_llm = self._non_thinking_llm or self._llm
         # judge_llm 回退到 non_thinking_llm / 主 llm，未配置 non_thinking_llm 时使用主 llm
@@ -1703,6 +1719,7 @@ class ReActAgentBuilder:
             pv_node=pv_node,
             tools=tools if tools else None,
             hook_runner=hook_runner,
+            memory_reference_model=memory_reference_model,
         )
 
         # 添加适配器

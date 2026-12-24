@@ -1,4 +1,4 @@
-"""测试入口默认补 `enabled=True`，并提供统一 v2 传输接缝夹具。"""
+"""测试入口默认补 `enabled=True`，并提供对齐真实 REST v2 响应契约的传输接缝夹具。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,16 @@ from unittest.mock import MagicMock
 from aidev_agent.services.agent.memory import automatic_memory
 
 
-def make_memory_manager(*, search_items: list[dict] | None = None, profiles: list[dict] | None = None) -> MagicMock:
-    """构造满足单轨 `memory_request` 接缝的测试 ResourceManager。"""
+def make_memory_manager(
+    *,
+    search_items: list[dict] | None = None,
+    profiles: list[dict] | None = None,
+    enabled_for_user: bool = True,
+) -> MagicMock:
+    """构造满足单轨 `memory_request` 接缝且贴合真实 `src/memory` v2 schema 的测试 ResourceManager。"""
     manager = MagicMock()
     manager.tenant_id = "default"
+    manager.memory_enabled_for_user.return_value = enabled_for_user
     ingested: list[dict] = []
     cited: list[str] = []
 
@@ -19,6 +25,15 @@ def make_memory_manager(*, search_items: list[dict] | None = None, profiles: lis
             return {"profiles": list(profiles or []), "catalog_text": ""}
         if method == "POST" and subpath == "search":
             return {"items": list(search_items or [])}
+        if method == "POST" and subpath == "catalog/browse":
+            return {
+                "snapshot_id": "snap-1",
+                "level": "domains",
+                "sections": [],
+                "page": (payload or {}).get("page", 1),
+                "page_size": (payload or {}).get("page_size", 20),
+                "total": 0,
+            }
         if method == "POST" and subpath == "sessions/rounds":
             for role in ("user", "assistant"):
                 ingested.append(
@@ -38,7 +53,10 @@ def make_memory_manager(*, search_items: list[dict] | None = None, profiles: lis
             cited.append(subpath.split("/")[1])
             return {"cited": True}
         if method == "POST" and subpath == "records":
-            return {"memory_id": "mem-created", **dict(payload or {})}
+            rec = {"memory_id": "mem-created", **dict(payload or {})}
+            return {"record": rec, "action": "ADD", "reason": "", "catalog_rebuild_scheduled": True}
+        if method == "DELETE" and subpath.startswith("records/"):
+            return {"memory_id": subpath.split("/", 1)[1], "status": "inactive"}
         return {}
 
     manager.memory_request.side_effect = _request
@@ -48,7 +66,7 @@ def make_memory_manager(*, search_items: list[dict] | None = None, profiles: lis
 
 
 def ingested_messages(manager) -> list[dict]:
-    """提取测试中通过 `POST sessions/ingest` 上报的消息列表（规范为 message_id / role / text）。"""
+    """提取测试中通过 `POST sessions/rounds` 或 `sessions/ingest` 上报的消息列表。"""
     records = getattr(manager, "ingested_records", None)
     if records is not None:
         return [{"message_id": item["message_id"], "role": item["role"], "text": item["content"]} for item in records]

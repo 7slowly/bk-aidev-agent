@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 
 import pytest
-from aidev_agent.core.tools.memory import MemoryRuntime
 from langchain_core.messages import AIMessage, HumanMessage
+
+from aidev_agent.core.tools.memory import MemoryRuntime
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 
@@ -76,7 +77,7 @@ def test_custom_runtime_cannot_merge_all_graph_history_into_round(scope_manager)
         "session_date": "2026-10-26",
         "messages": [],
     }
-    runtime = MemoryRuntime(lambda _: context, manager=scope_manager)
+    runtime = MemoryRuntime(lambda _: context, transport=scope_manager)
     old = [HumanMessage(id="old-u", content="Old question"), AIMessage(id="old-a", content="Old answer")]
     current = [
         HumanMessage(id="new-u", content="New question", response_metadata={"timestamp": "2026-10-26T00:00:00Z"}),

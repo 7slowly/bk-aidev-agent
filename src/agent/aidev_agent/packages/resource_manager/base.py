@@ -21,6 +21,7 @@ from copy import deepcopy
 from functools import partial
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, List, Optional
+from urllib.parse import unquote
 
 import httpx
 from ag_ui.core import BaseEvent
@@ -55,6 +56,9 @@ if TYPE_CHECKING:
     from aidev_agent.services.messages_handler.producer import ProducerRunner
 
 _logger = getLogger(__name__)
+
+_MEMORY_ALLOWED_HEADERS = frozenset({"x-request-id", "traceparent", "tracestate", "accept-language"})
+_MEMORY_FORBIDDEN_SUBPATH_ROOTS = frozenset({"admin", "internal", "api-keys", "buckets", "outbox"})
 
 
 def construct_tools_safely(
@@ -325,24 +329,57 @@ class BaseResourceManager(abc.ABC):
         return client
 
     @staticmethod
-    def _memory_headers(headers: dict | None) -> dict:
-        """清洗调用方传入的记忆请求头。
-
-        出现 `X-Bkapi-Authorization`（大小写不敏感）时抛 `ValueError`，鉴权只能由资源管理器注入；
-        同时移除 `X-BKAIDEV-USER`，避免调用方覆盖用户身份。
-        """
-        if any(key.lower() == AUTHORIZATION_HEADER.lower() for key in (headers or {})):
+    def _memory_headers(headers: dict | None) -> dict[str, str]:
+        """按严格大小写不敏感白名单清洗记忆请求头，阻断认证、身份与提权头伪造。"""
+        if any(
+            isinstance(key, str) and key.lower() in {AUTHORIZATION_HEADER.lower(), "authorization"}
+            for key in (headers or {})
+        ):
             raise ValueError("Personal-memory authorization must come from the resource manager")
-        return {key: value for key, value in (headers or {}).items() if key.lower() != "x-bkaidev-user"}
+        return {
+            key: str(value)
+            for key, value in (headers or {}).items()
+            if isinstance(key, str) and key.lower() in _MEMORY_ALLOWED_HEADERS
+        }
+
+    @staticmethod
+    def _validate_memory_subpath(subpath: str) -> str:
+        """校验记忆子路径，拦截空路径、绝对 URL、路径穿越及高权限管理前缀。"""
+        if not isinstance(subpath, str):
+            raise ValueError("Invalid memory subpath")
+        clean = subpath.lstrip("/")
+        if not clean:
+            raise ValueError("Memory subpath must not be empty")
+        decoded = unquote(unquote(clean))
+        for candidate in (subpath, clean, decoded):
+            if (
+                "://" in candidate
+                or "\\" in candidate
+                or "?" in candidate
+                or "#" in candidate
+                or ".." in candidate
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+            ):
+                raise ValueError("Invalid memory subpath")
+        for candidate in (clean, decoded.lstrip("/")):
+            segments = [seg for seg in candidate.split("/") if seg]
+            if not segments or any(seg in {".", ".."} for seg in segments):
+                raise ValueError("Invalid memory subpath")
+            if segments[0].lower() in _MEMORY_FORBIDDEN_SUBPATH_ROOTS:
+                raise ValueError("Forbidden memory subpath")
+        return clean
 
     @staticmethod
     def _unwrap_memory_response(response: Any) -> dict:
-        """兼容 Django Ninja 原生字典与平台外层 {result, data} 包装，统一返回业务字典。"""
-        if isinstance(response, dict) and "result" in response and isinstance(response.get("data"), dict):
-            return response["data"]
-        if isinstance(response, dict):
-            return response
-        return {}
+        """兼容平台外层 {result, data} 包装与 Django Ninja 原生字典，失败响应显式抛异常。"""
+        if not isinstance(response, dict):
+            return {}
+        if "result" in response:
+            if not response.get("result"):
+                raise RuntimeError(str(response.get("message") or "Memory request failed"))
+            data = response.get("data")
+            return data if isinstance(data, dict) else {}
+        return response
 
     def memory_request(
         self,
@@ -355,7 +392,7 @@ class BaseResourceManager(abc.ABC):
         headers: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
-        """统一执行独立记忆服务 REST v2 调用：配置直连基地址时走 httpx，否则经 APIGW JWT 代理。"""
+        """统一经 APIGW JWT 代理调用独立记忆服务 REST v2。"""
         if not isinstance(username, str) or not username.strip():
             raise ValueError("Personal memory requires an authenticated username")
         normalized_method = method.strip().upper()
@@ -368,34 +405,13 @@ class BaseResourceManager(abc.ABC):
         if normalized_method not in op_map:
             raise ValueError(f"Unsupported memory HTTP method: {method}")
 
+        clean_subpath = self._validate_memory_subpath(subpath)
         clean_headers = self._memory_headers(headers)
         clean_headers["X-Memory-End-User-Id"] = username.strip()
         effective_agent = (agent_code or "").strip() or (self.get_agent_code() or "").strip()
         if effective_agent:
             clean_headers["X-Bkaidev-Agent"] = effective_agent
-        clean_subpath = subpath.lstrip("/")
         effective_timeout = settings.BKAI_MEMORY_V2_TIMEOUT if timeout is None else timeout
-
-        direct_base = str(settings.BKAI_MEMORY_V2_BASE_URL or "").strip().rstrip("/")
-        if direct_base:
-            direct_headers = dict(clean_headers)
-            direct_headers["X-Memory-End-User-Id"] = username.strip()
-            api_key = str(settings.BKAI_MEMORY_V2_API_KEY or "").strip()
-            if api_key:
-                direct_headers["Authorization"] = f"Bearer {api_key}"
-            tenant_id = getattr(self, "tenant_id", None) or resolve_app_tenant_id()
-            if tenant_id:
-                direct_headers.setdefault(TENANT_HEADER, str(tenant_id))
-            resp = httpx.request(
-                normalized_method,
-                f"{direct_base}/{clean_subpath}",
-                params=payload if normalized_method == "GET" else None,
-                json=payload if normalized_method in {"POST", "PATCH"} else None,
-                headers=direct_headers,
-                timeout=effective_timeout,
-            )
-            resp.raise_for_status()
-            return self._unwrap_memory_response(resp.json())
 
         call_kwargs: dict[str, Any] = {
             "path_params": {"subpath": clean_subpath},

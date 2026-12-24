@@ -6,10 +6,11 @@ import time
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
+
 from aidev_agent.core.tools.memory import MemoryRuntime
 from aidev_agent.services.agent.memory import completed_history
 from aidev_agent.utils.message_text import strip_think_blocks
-from langchain_core.messages import AIMessage
 from tests.services.agent.memory_runtime import ingested_messages
 
 from .test_memory_native_source import capture, persisted_events, source_manager
@@ -131,7 +132,7 @@ def test_visible_literal_survives_current_writer_history_and_reference_audit(pro
             "session_date": "2026-10-22",
             "messages": [],
         },
-        manager=manager,
+        transport=manager,
     )
     runtime.complete({"messages": [answer]}, {})
     current = ingested_messages(manager)

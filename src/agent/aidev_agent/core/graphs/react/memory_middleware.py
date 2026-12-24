@@ -21,7 +21,7 @@ class MemoryPromptMiddleware:
 
     @staticmethod
     def _inject_context(ctx: ProcessorContext, prepared: dict[str, Any]) -> None:
-        """分块注入 L0 静态上下文（画像+只读目录）与 L1 本轮检索命中。"""
+        """分块注入静态 L0（system 槽位，利于 KV prefix cache）与动态 L1（优先 human 槽位）。"""
         is_jinja = ctx.prompt_slots.template_format == "jinja2"
         profiles = prepared.get("profiles") or []
         catalog_text = str(prepared.get("catalog_text") or "").strip()
@@ -44,10 +44,17 @@ class MemoryPromptMiddleware:
 
         if hits:
             l1_slot = "{{ memory_l1_context }}" if is_jinja else "{memory_l1_context}"
-            ctx.prompt_slots.system = (ctx.prompt_slots.system or "") + (
-                "\n\n# 本轮记忆候选命中（L1 检索结果）\n"
+            l1_block = (
+                "# 本轮记忆候选命中（L1 检索结果）\n"
                 "以下 JSON 为本轮检索到的候选记忆摘要，请结合 source_label 与当前问题谨慎采用；"
                 "若某条记忆 has_details=true 且需展开细节，调用 memory_read(memory_ids=[...])。"
                 "检索命中本身不表示已引用。\n" + l1_slot
             )
+            # 优先将每轮动态变化的 L1 命中注入 human 槽位（位于 system 与 chat_history 之后），
+            # 保护静态 system + L0 的 KV prefix cache；若调用方未使用 human 槽位则回退到 system 末尾。
+            human_slot = getattr(ctx.prompt_slots, "human", "")
+            if isinstance(human_slot, str) and human_slot:
+                ctx.prompt_slots.human = l1_block + "\n\n" + human_slot
+            else:
+                ctx.prompt_slots.system = (ctx.prompt_slots.system or "") + "\n\n" + l1_block
             ctx.variables["memory_l1_context"] = json.dumps(hits, ensure_ascii=False)

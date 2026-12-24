@@ -19,6 +19,11 @@ from ag_ui.core import (
     TextMessageContentEvent,
     TextMessageStartEvent,
 )
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk
+from langchain_core.tools import StructuredTool
+
 from aidev_agent.core.ag_ui.agent import LangGraphAgent
 from aidev_agent.core.ag_ui.event_builders import build_model_end_payload
 from aidev_agent.core.ag_ui.types import SessionPersistenceEventNames
@@ -35,10 +40,6 @@ from aidev_agent.services.agent.memory import completed_history
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from aidev_agent.utils.event import RunId
 from aidev_agent.utils.message_metadata import finalize_memory_source, memory_finish_reason
-from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatGenerationChunk
-from langchain_core.tools import StructuredTool
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 
@@ -741,7 +742,7 @@ def test_custom_runtime_only_submits_final_answer_from_state_history(memory_mana
         "session_date": "2026-10-21",
         "messages": [],
     }
-    runtime = MemoryRuntime(lambda _: context, manager=memory_manager)
+    runtime = MemoryRuntime(lambda _: context, transport=memory_manager)
     old = AIMessage(id="old", content="Earlier answer", response_metadata={"timestamp": "2026-10-20T00:00:00Z"})
     answer = AIMessage(id="new", content="Current answer", response_metadata={"timestamp": "2026-10-21T00:00:00Z"})
     runtime.complete({"messages": [old, answer]}, {})
