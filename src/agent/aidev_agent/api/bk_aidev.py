@@ -16,14 +16,18 @@ from aidev_agent.config import settings
 
 
 class OpenApiGroup(OperationGroup):
-    memory_schemas = bind_property(
-        Operation, name="memory_schemas", method="GET", path="/openapi/aidev/agents/v1/memory/schemas/"
+    # 独立记忆服务 REST v2 统一子路径代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v2/memory/）
+    memory_v2_get = bind_property(
+        Operation, name="memory_v2_get", method="GET", path="/openapi/aidev/memory/v2/{subpath}"
     )
-    memory_tool = bind_property(
-        Operation, name="memory_tool", method="POST", path="/openapi/aidev/agents/v1/memory/tool/"
+    memory_v2_post = bind_property(
+        Operation, name="memory_v2_post", method="POST", path="/openapi/aidev/memory/v2/{subpath}"
     )
-    complete_memory_round = bind_property(
-        Operation, name="complete_memory_round", method="POST", path="/openapi/aidev/agents/v1/memory/complete_round/"
+    memory_v2_patch = bind_property(
+        Operation, name="memory_v2_patch", method="PATCH", path="/openapi/aidev/memory/v2/{subpath}"
+    )
+    memory_v2_delete = bind_property(
+        Operation, name="memory_v2_delete", method="DELETE", path="/openapi/aidev/memory/v2/{subpath}"
     )
 
     create_knowledgebase_query = bind_property(

@@ -1,71 +1,31 @@
-"""Automatic personal-memory binding for the standard SDK chat entry point."""
+# -*- coding: utf-8 -*-
+"""标准 SDK 对话入口的记忆自动装配（单轨直连独立记忆服务 REST v2）。"""
 
 import hashlib
 import json
 import logging
-import threading
-import time
 from datetime import datetime, timezone
+from typing import Any
 
 from langchain_core.messages import HumanMessage
 
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime, is_complete_ai_message, message_timestamp
+from aidev_agent.config import settings
+from aidev_agent.core.tools.memory import (
+    MAX_MEMORIES_LIMIT,
+    MAX_PROFILES_LIMIT,
+    MAX_QUERY_CHARS_LIMIT,
+    MemoryRuntime,
+    extract_message_text,
+    message_timestamp,
+)
 from aidev_agent.utils.message_metadata import is_complete_finish_reason
 from aidev_agent.utils.message_text import strip_think_blocks
 
 logger = logging.getLogger(__name__)
-MEMORY_REQUEST_TIMEOUT = 2
-# 用户未获记忆权限或探测失败后，在该时长内不再为同一智能体与用户重复探测；启用结果不缓存。
-POLICY_DISABLED_TTL = 60
-POLICY_FAILURE_TTL = 30
-POLICY_CACHE_MAX_ENTRIES = 4096
-
-_policy_suppressed_until: dict[tuple, float] = {}
-_policy_lock = threading.Lock()
-
-
-def _policy_key(manager, username: str, agent_code: str) -> tuple:
-    """返回探测抑制的缓存键，包含 manager 类型、租户与应用，避免不同租户的同名智能体互相影响。"""
-    return (
-        type(manager).__qualname__,
-        getattr(manager, "tenant_id", None),
-        getattr(manager, "app_code", None),
-        agent_code,
-        username,
-    )
-
-
-def _policy_suppressed(key: tuple) -> bool:
-    """判断该键当前是否处于探测抑制期，过期条目顺带删除。"""
-    with _policy_lock:
-        until = _policy_suppressed_until.get(key)
-        if until is None:
-            return False
-        if until > time.monotonic():
-            return True
-        del _policy_suppressed_until[key]
-        return False
-
-
-def _suppress_policy(key: tuple, ttl: float) -> None:
-    """记录探测抑制期；条目数达到上限时先清理过期条目，仍满则淘汰最早写入的条目。"""
-    now = time.monotonic()
-    with _policy_lock:
-        _policy_suppressed_until.pop(key, None)
-        if len(_policy_suppressed_until) >= POLICY_CACHE_MAX_ENTRIES:
-            for stale in [item for item, until in _policy_suppressed_until.items() if until <= now]:
-                del _policy_suppressed_until[stale]
-        while len(_policy_suppressed_until) >= POLICY_CACHE_MAX_ENTRIES:
-            del _policy_suppressed_until[next(iter(_policy_suppressed_until))]
-        _policy_suppressed_until[key] = now + ttl
 
 
 def history_timestamp(data: dict) -> str | None:
-    """从一条宿主历史记录中解析消息时间，返回归一化 ISO 字符串或 `None`。
-
-    优先取 `builtin_property.source_timestamp`；非 assistant 消息可回退到 `created_at`
-    （assistant 的落库时间不等于模型完成时间，故不使用），最后回退到 `timestamp`。
-    """
+    """从宿主历史记录解析消息时间：优先 source_timestamp，非 assistant 可回退 created_at，最后回退 timestamp。"""
     return (
         message_timestamp((data.get("builtin_property") or {}).get("source_timestamp"))
         or (message_timestamp(data.get("created_at")) if data.get("role") != "assistant" else None)
@@ -74,14 +34,7 @@ def history_timestamp(data: dict) -> str | None:
 
 
 def completed_history(history, session_id: str) -> list[dict]:
-    """把宿主会话历史转换为个人记忆可用的已完成消息快照。
-
-    仅保留文本非空的 user/assistant 消息；assistant 消息若状态未完成、含工具调用、被标记为
-    非记忆来源或 `finish_reason` 不完整则跳过，并优先使用 `source_text`、剔除推理块。
-    消息 ID 依次取 `builtin_property.message_id`、记录 `id`，都缺失时按会话、序号、角色和
-    文本哈希生成稳定的 `host-` ID。无可解析时间、`status` 不为 `complete` 且未标记
-    `memory_source_complete=True` 的 assistant 消息也会被排除。
-    """
+    """把宿主会话历史转换为记忆模块可用的已完成消息快照，过滤未完成回答、工具中间态与思考块。"""
     snapshot = []
     for index, record in enumerate(history or []):
         data = record.model_dump() if hasattr(record, "model_dump") else record
@@ -99,7 +52,6 @@ def completed_history(history, session_id: str) -> list[dict]:
         ):
             continue
         identity = json.dumps([session_id, index, data["role"], text], ensure_ascii=False)
-        # The database primary key differs from the host/model message identity.
         message_id = str(
             builtin.get("message_id") or data.get("id") or "host-" + hashlib.sha256(identity.encode()).hexdigest()
         )
@@ -124,84 +76,8 @@ def completed_history(history, session_id: str) -> list[dict]:
     return snapshot
 
 
-def automatic_personal_memory(
-    manager,
-    username: str,
-    session_id: str,
-    history,
-    messages,
-    *,
-    agent_code: str = "",
-    memory_settings: dict | None = None,
-):
-    """为标准 SDK 对话入口自动构建个人记忆运行时，不可用时返回 `None` 以降级为普通对话。
-
-    直接使用原配置接口已选好的 `memory_settings`；未配置或 `enabled` 不为 True 时不探测、不创建运行时。
-    要求 `agent_code`、`username`、`session_id` 有效且 `manager` 实现三个记忆接口；用户特性权限返回
-    `enabled` 不为 `True` 时不启用。只绑定当前轮用户输入；历史原文只在单次工具明确选择角色时按需读取，并以 best-effort 模式和 `MEMORY_REQUEST_TIMEOUT` 超时创建运行时、预先生成工具。
-    平台判定未启用时 `POLICY_DISABLED_TTL` 秒内、探测失败时 `POLICY_FAILURE_TTL` 秒内不再重复探测，
-    因此用户获权最多延迟该时长生效。任何异常只记录告警并返回 `None`，不阻断对话。
-    """
-    if not (memory_settings or {}).get("enabled", False):
-        return None
-    if not isinstance(agent_code, str) or not agent_code.strip():
-        return None
-    if not manager or not isinstance(username, str) or not username.strip() or not session_id:
-        return None
-    if not all(
-        callable(getattr(manager, name, None)) for name in ["memory_schemas", "memory_tool", "complete_memory_round"]
-    ):
-        return None
-    key = _policy_key(manager, username, agent_code)
-    if _policy_suppressed(key):
-        return None
-    try:
-        schemas = manager.memory_schemas(username=username, agent_code=agent_code, timeout=MEMORY_REQUEST_TIMEOUT)
-    except Exception as error:
-        _suppress_policy(key, POLICY_FAILURE_TTL)
-        logger.warning("Personal memory unavailable; continuing chat: %s", type(error).__name__)
-        return None
-    if not isinstance(schemas, dict) or schemas.get("enabled") is not True:
-        _suppress_policy(key, POLICY_DISABLED_TTL)
-        return None
-    try:
-        overrides = {
-            field: memory_settings[field]
-            for field in ("max_memories", "max_context_chars")
-            if memory_settings is not None and memory_settings.get(field) is not None
-        }
-        if any(type(value) is not int or value <= 0 for value in overrides.values()):
-            raise ValueError("Personal-memory agent limits must be positive integers")
-        if overrides:
-            # 使用宿主已选定的草稿/发布快照；不修改 manager 可能复用的空间策略对象。
-            schemas = {**schemas, "prefetch": {**schemas.get("prefetch", {}), **overrides}}
-        records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
-        snapshot = current_input(records, messages, session_id)
-        context = {
-            "username": username,
-            "agent_code": agent_code,
-            "session_id": session_id,
-            "session_date": session_date(records),
-            "messages": snapshot,
-        }
-        runtime = PersonalMemoryRuntime(
-            lambda config: context,
-            manager=manager,
-            schemas=schemas,
-            best_effort=True,
-            request_timeout=MEMORY_REQUEST_TIMEOUT,
-            include_state_input=False,
-            tool_source_provider=lambda role: selected_sources(records, messages, snapshot, session_id, role),
-        )
-        runtime.make_tools()
-        return runtime
-    except Exception as error:
-        logger.warning("Personal memory unavailable; continuing chat: %s", type(error).__name__)
-        return None
-
-
-def current_input(history, messages, session_id):
-    """只取本轮最后一条用户输入；按 ID 回查宿主原文，不把历史带入自动抽取。"""
+def current_input(history, messages, session_id) -> list[dict]:
+    """只取本轮最后一条用户输入；优先按 ID 回查宿主原文，兼容多模态文本提取。"""
     current = next((message for message in reversed(messages) if isinstance(message, HumanMessage)), None)
     if current is None:
         return (
@@ -219,9 +95,10 @@ def current_input(history, messages, session_id):
         }
         if current.id and str(current.id) in ids:
             return completed_history([record], session_id)
-    if not current.id or not isinstance(current.content, str):
+    text = extract_message_text(current.content)
+    if not current.id or not text:
         return []
-    item = {"message_id": current.id, "role": "user", "text": current.content, "complete": True}
+    item = {"message_id": current.id, "role": "user", "text": text, "complete": True}
     stamp = (
         message_timestamp(current.response_metadata.get("source_timestamp"))
         or history_timestamp(current.response_metadata)
@@ -232,34 +109,8 @@ def current_input(history, messages, session_id):
     return [item]
 
 
-def selected_sources(history, messages, current, session_id, role):
-    """单次 role 原文保存只发送明确选择的最近来源，不将其他历史提交为记忆输入。"""
-    sources = completed_history(history, session_id)
-    known = {item["message_id"] for item in sources}
-    for message in messages:
-        if is_complete_ai_message(message) and message.id and message.id not in known:
-            sources.extend(
-                completed_history(
-                    [
-                        {
-                            "id": message.id,
-                            "role": "assistant",
-                            "content": message.content,
-                            "builtin_property": message.response_metadata,
-                        }
-                    ],
-                    session_id,
-                )
-            )
-            known.add(message.id)
-    sources.extend(item for item in current if item["message_id"] not in known)
-    roles = {"user", "assistant"} if role == "all" else {role}
-    latest = {item["role"]: item for item in sources if item["role"] in roles}
-    return [item for item in sources if latest.get(item["role"]) is item]
-
-
 def session_date(history) -> str:
-    """返回会话日期（`YYYY-MM-DD`）：取历史中第一条可解析时间的消息日期，无可用时间时取当前 UTC 日期。"""
+    """返回会话日期（YYYY-MM-DD）：取历史中第一条可解析时间的消息日期，缺失时取当前 UTC 日期。"""
     for record in history or []:
         data = record.model_dump() if hasattr(record, "model_dump") else record
         if isinstance(data, dict):
@@ -267,3 +118,86 @@ def session_date(history) -> str:
             if stamp is not None:
                 return datetime.fromisoformat(stamp).date().isoformat()
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def _resolve_bool_setting(value: Any, *, default: bool = False) -> bool:
+    """将布尔配置项（含环境变量/配置字符串形态）安全规范化为 bool。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "y", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "n", "off", ""}:
+            return False
+    raise ValueError(f"Invalid boolean memory setting: {value!r}")
+
+
+def automatic_memory(
+    manager,
+    username: str,
+    session_id: str,
+    history,
+    messages,
+    *,
+    agent_code: str = "",
+    memory_settings: dict | None = None,
+) -> MemoryRuntime | None:
+    """为标准 SDK 对话入口自动构建记忆运行时；未开启、无权限或传输接缝缺失时直接返回 None（零工具暴露）。"""
+    if not (memory_settings or {}).get("enabled", False):
+        return None
+    if not isinstance(agent_code, str) or not agent_code.strip():
+        return None
+    if not manager or not isinstance(username, str) or not username.strip() or not session_id:
+        return None
+    if not callable(getattr(manager, "memory_request", None)):
+        return None
+    clean_username = username.strip()
+    try:
+        # 入口权限预检：宿主明确判定用户无记忆权限时直接返回 None，零工具注入、零图节点、零额外 RTT
+        enabled_check = getattr(manager, "memory_enabled_for_user", None)
+        if callable(enabled_check) and not enabled_check(clean_username):
+            return None
+
+        overrides = {
+            field: memory_settings[field]
+            for field in ("max_memories", "max_profiles", "max_context_chars", "max_query_chars")
+            if memory_settings is not None and memory_settings.get(field) is not None
+        }
+        if any(type(value) is not int or value <= 0 for value in overrides.values()):
+            raise ValueError("Memory agent limits must be positive integers")
+
+        raw_enable_audit = (
+            memory_settings.get("enable_reference_audit")
+            if memory_settings is not None and memory_settings.get("enable_reference_audit") is not None
+            else settings.BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT
+        )
+        enable_reference_audit = _resolve_bool_setting(raw_enable_audit, default=False)
+
+        records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
+        snapshot = current_input(records, messages, session_id)
+        context = {
+            "tenant_id": str(getattr(manager, "tenant_id", "") or "").strip(),
+            "username": clean_username,
+            "agent_code": agent_code.strip(),
+            "session_id": str(session_id).strip(),
+            "messages": snapshot,
+        }
+        return MemoryRuntime(
+            lambda config: context,
+            transport=manager,
+            enable_reference_audit=enable_reference_audit,
+            best_effort=True,
+            request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
+            write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),
+            reference_timeout=float(settings.BKAI_MEMORY_V2_REFERENCE_TIMEOUT),
+            max_memories=min(overrides.get("max_memories", 5), MAX_MEMORIES_LIMIT),
+            max_profiles=min(overrides.get("max_profiles", 12), MAX_PROFILES_LIMIT),
+            max_context_chars=overrides.get("max_context_chars", 4000),
+            max_query_chars=min(overrides.get("max_query_chars", MAX_QUERY_CHARS_LIMIT), MAX_QUERY_CHARS_LIMIT),
+        )
+    except Exception as error:  # noqa: BLE001 - 任何配置或装配异常均记录告警并降级普通对话
+        logger.warning("Memory runtime unavailable; continuing chat: %s", type(error).__name__)
+        return None

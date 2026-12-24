@@ -7,19 +7,10 @@ from aidev_agent.core.nodes.model.model_chain import _build_model_chain
 from aidev_agent.core.nodes.model.pydantic_models import ModelChainState, ProcessorContext
 from aidev_agent.core.nodes.model.quality_gate import QualityGate
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
-from aidev_agent.services.agent import memory
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from aidev_agent.services.event_handlers.base import BaseSessionWriter
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.prompts import ChatPromptTemplate
-
-
-def test_full_cache_prunes_expired_entries_before_eviction(monkeypatch):
-    monkeypatch.setattr(memory, "_policy_suppressed_until", {("expired",): 10.0, ("valid",): 30.0})
-    monkeypatch.setattr(memory, "POLICY_CACHE_MAX_ENTRIES", 2)
-    monkeypatch.setattr(memory.time, "monotonic", lambda: 20.0)
-    memory._suppress_policy(("new",), 10)
-    assert memory._policy_suppressed_until == {("valid",): 30.0, ("new",): 30.0}
 
 
 def test_default_source_update_delegates_without_changing_payload():

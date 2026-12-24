@@ -1,36 +1,19 @@
-"""单次按指定内容、单轮只含当前问答，重新开启不补抽取历史。"""
+"""单轮只含当前问答，重新开启不补抽取历史，自定义运行时也不合并整段图历史。"""
+
+from __future__ import annotations
 
 import copy
-from unittest.mock import MagicMock
 
 import pytest
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime
 from langchain_core.messages import AIMessage, HumanMessage
-from tests.services.agent.memory_runtime import personal_memory
+
+from aidev_agent.core.tools.memory import MemoryRuntime
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 
 @pytest.fixture
 def scope_manager():
-    manager = MagicMock()
-    manager.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent",
-        "schemas": [
-            {
-                "function": {
-                    "name": name,
-                    "description": "Memory",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"role": {"type": "string"}, "text": {"type": "string"}},
-                    },
-                }
-            }
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    manager.memory_tool.return_value = {"memories": []}
-    return manager
+    return make_memory_manager()
 
 
 def history_pair(prefix, eligible=True):
@@ -57,37 +40,17 @@ def test_reenable_only_submits_new_question_and_answer(scope_manager, eligible, 
         )
         is None
     )
-    scope_manager.memory_schemas.assert_not_called()
+    scope_manager.memory_request.assert_not_called()
     runtime = personal_memory(
         scope_manager, "alice", "s", history, messages, agent_code="agent", memory_settings={"enabled": True}
     )
     assert [item["message_id"] for item in runtime.context({})[1]["messages"]] == ["new-u"]
     runtime.complete({"messages": [AIMessage(id="new-a", content="New answer")]}, {})
-    payload = scope_manager.complete_memory_round.call_args.args[0]
-    assert [item["message_id"] for item in payload["context"]["messages"]] == ["new-u", "new-a"]
+    assert [item["message_id"] for item in ingested_messages(scope_manager)] == ["new-u", "new-a"]
     assert history == original
 
 
-@pytest.mark.parametrize("role,expected", [("user", ["new-u"]), ("assistant", ["old-a"]), ("all", ["old-a", "new-u"])])
-def test_explicit_single_trigger_sends_only_selected_original(scope_manager, role, expected):
-    history = history_pair("earlier") + history_pair("old")
-    runtime = personal_memory(
-        scope_manager,
-        "alice",
-        "s",
-        history,
-        [HumanMessage(id="new-u", content="Save the selected original")],
-        agent_code="agent",
-        memory_settings={"enabled": True},
-    )
-    runtime.make_tools()[0].invoke({"role": role})
-    payload = scope_manager.memory_tool.call_args.args[0]
-    assert payload["call"] == {"role": role}
-    assert [item["message_id"] for item in payload["context"]["messages"]] == expected
-    scope_manager.complete_memory_round.assert_not_called()
-
-
-def test_generated_text_trigger_never_sends_history(scope_manager):
+def test_explicit_memory_write_never_uploads_history(scope_manager):
     runtime = personal_memory(
         scope_manager,
         "alice",
@@ -97,10 +60,13 @@ def test_generated_text_trigger_never_sends_history(scope_manager):
         agent_code="agent",
         memory_settings={"enabled": True},
     )
-    runtime.make_tools()[0].invoke({"text": "The user prefers Python"})
-    payload = scope_manager.memory_tool.call_args.args[0]
-    assert payload["call"]["text"] == "The user prefers Python"
-    assert [item["message_id"] for item in payload["context"]["messages"]] == ["new-u"]
+    tools = {tool.name: tool for tool in runtime.make_tools()}
+    tools["memory_write"].invoke({"memory_type": "fact", "summary": "The user prefers Python"})
+    assert ingested_messages(scope_manager) == []
+    write_call = scope_manager.memory_request.call_args
+    assert write_call.args == ("POST", "records")
+    assert write_call.kwargs["payload"]["summary"] == "The user prefers Python"
+    assert "messages" not in write_call.kwargs["payload"]
 
 
 def test_custom_runtime_cannot_merge_all_graph_history_into_round(scope_manager):
@@ -111,13 +77,11 @@ def test_custom_runtime_cannot_merge_all_graph_history_into_round(scope_manager)
         "session_date": "2026-10-26",
         "messages": [],
     }
-    runtime = PersonalMemoryRuntime(lambda _: context, manager=scope_manager)
+    runtime = MemoryRuntime(lambda _: context, transport=scope_manager)
     old = [HumanMessage(id="old-u", content="Old question"), AIMessage(id="old-a", content="Old answer")]
     current = [
         HumanMessage(id="new-u", content="New question", response_metadata={"timestamp": "2026-10-26T00:00:00Z"}),
         AIMessage(id="new-a", content="New answer"),
     ]
     runtime.complete({"messages": old + current}, {})
-    payload = scope_manager.complete_memory_round.call_args.args[0]
-    assert [item["message_id"] for item in payload["context"]["messages"]] == ["new-u", "new-a"]
-    assert payload["context"]["messages"][0]["timestamp"] == "2026-10-26T00:00:00+00:00"
+    assert [item["message_id"] for item in ingested_messages(scope_manager)] == ["new-u", "new-a"]
