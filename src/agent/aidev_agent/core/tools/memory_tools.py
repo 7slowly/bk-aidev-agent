@@ -174,7 +174,7 @@ class MemorySaveArgs(BaseModel):
     )
     share_scope: ShareScopeLiteral = Field(
         default="auto",
-        description="个人共享范围：auto（默认按策略路由）/ local（仅当前助手）/ shared（同空间或同应用跨助手个人共享）",
+        description="个人记忆范围，auto 按宿主策略保存，local 仅当前项目或助手，shared 在宿主允许的范围内共享",
     )
 
 

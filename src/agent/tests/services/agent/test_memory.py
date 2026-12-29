@@ -261,6 +261,36 @@ def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkey
     )
 
 
+def test_host_memory_scopes_isolate_snapshots_prepared_state_and_cooldown():
+    class Manager(BaseResourceManager):
+        def __init__(self, scope):
+            self.tenant_id = "t"
+            self.memory_cache_scope = scope
+
+        def memory_request(self, method, subpath, **kwargs):
+            if self.memory_cache_scope == "unavailable":
+                raise RuntimeError("暂时不可用")
+            return {"catalog_text": self.memory_cache_scope} if subpath == "context" else {"items": []}
+
+    state = {"messages": [HumanMessage(id="m", content="列出偏好")]}
+
+    def runtime(scope):
+        return automatic_memory(Manager(scope), "alice", "s", [], [], agent_code="a", memory_settings={"enabled": True})
+
+    reset_memory_runtime_caches()
+    try:
+        assert not runtime("unavailable").prepare(state)["memory"]["scope"]
+        preview = runtime("preview")
+        prepared = preview.prepare(state)
+        assert prepared["memory"]["catalog_text"] == "preview"
+        live = runtime("live")
+        assert live.prepared_context({**state, **prepared}) is None
+        assert live.prepare(state)["memory"]["catalog_text"] == "live"
+        assert runtime("preview").prepared_context({**state, **prepared})["catalog_text"] == "preview"
+    finally:
+        reset_memory_runtime_caches()
+
+
 def test_stateless_http_turns_share_frozen_l0_and_cooldown_across_resource_manager_instances():
     """模拟生产多轮无状态 HTTP 对话：每轮新建 BaseResourceManager 子类实例，仍跨轮复用 Turn-0 L0 与故障冷却。"""
     context_calls: list[str] = []

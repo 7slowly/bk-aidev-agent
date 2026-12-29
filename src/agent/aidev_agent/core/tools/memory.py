@@ -124,8 +124,8 @@ def _serialize_tool_arguments(raw_args: Any) -> str:
     return text[:_TOOL_CALL_ARGS_MAX_CHARS]
 
 
-def _extract_round_tool_calls(messages: list) -> list[dict[str, str]]:
-    """提取本轮（最后一条 HumanMessage 之后）非记忆工具调用与结果对，供会话摄取提取经验。"""
+def _extract_round_tool_calls(messages: list) -> list[dict[str, str]] | None:
+    """提取本轮业务工具调用。遇到限定范围的保存或原位更新时跳过整轮自动学习。"""
     start = max((idx for idx, msg in enumerate(messages) if isinstance(msg, HumanMessage)), default=-1)
     round_messages = messages[start + 1 :]
     if not round_messages:
@@ -146,7 +146,12 @@ def _extract_round_tool_calls(messages: list) -> list[dict[str, str]]:
             if not isinstance(call, dict):
                 continue
             tool_name = str(call.get("name") or "").strip()
-            if not tool_name or tool_name in _EXCLUDED_TOOL_NAMES:
+            if tool_name == "memory_save":
+                args = call.get("args") or {}
+                # 局部保存与原位更新的范围可能小于默认写入范围，不能再次从原文抽取。
+                if args.get("share_scope") == "local" or args.get("replace_memory_id"):
+                    return None
+            if not tool_name or tool_name in _EXCLUDED_TOOL_NAMES or len(collected) >= _TOOL_CALLS_MAX_PER_ROUND:
                 continue
             call_id = str(call.get("id") or "").strip()
             collected.append(
@@ -157,8 +162,6 @@ def _extract_round_tool_calls(messages: list) -> list[dict[str, str]]:
                     "result_text": results_by_id.get(call_id, ""),
                 }
             )
-            if len(collected) >= _TOOL_CALLS_MAX_PER_ROUND:
-                return collected
     return collected
 
 
@@ -322,6 +325,9 @@ class MemoryRuntime:
         content_hash = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()
         msg_id = str(message.id or content_hash[:16])
         scope = [ctx.get("tenant_id"), username, ctx["agent_code"], ctx["session_id"], msg_id, content_hash]
+        # 恢复图状态时也校验宿主场景，避免复用另一场景已准备的上下文。
+        if isinstance(self._cache_scope, str):
+            scope.append(self._cache_scope)
         current = next((item for item in reversed(ctx["messages"]) if item.get("role") == "user"), None)
         query_text = str(current.get("text")) if isinstance(current, dict) and current.get("text") else text
         return scope, query_text
@@ -648,6 +654,8 @@ class MemoryRuntime:
             ).hexdigest()
         )
         round_tool_calls = _extract_round_tool_calls(messages)
+        if round_tool_calls is None:
+            return
         if user_text is not None and user_msg_id is not None:
             client.ingest_round(
                 session_id,

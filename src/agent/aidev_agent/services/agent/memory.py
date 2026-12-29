@@ -38,9 +38,11 @@ def reset_memory_runtime_caches() -> None:
 
 
 def _resolve_cache_scope(manager: Any) -> int | str:
-    """真实 ResourceManager 子类按类型名跨请求共享状态；测试替身按实例 ID 隔离，防跨用例污染。"""
+    """同类资源管理器按宿主指定的场景复用快照与冷却状态。"""
     if isinstance(manager, BaseResourceManager):
-        return f"{type(manager).__module__}.{type(manager).__qualname__}"
+        owner = f"{type(manager).__module__}.{type(manager).__qualname__}"
+        scope = getattr(manager, "memory_cache_scope", "")
+        return f"{owner}:{scope}" if isinstance(scope, str) and scope else owner
     return id(manager)
 
 

@@ -395,6 +395,23 @@ def test_ingest_round_collects_non_memory_tool_calls_and_filters_memory_tools():
     assert "shard-3" in tool_calls[0]["result_text"]
 
 
+@pytest.mark.parametrize("args", [{"share_scope": "local"}, {"replace_memory_id": "m"}])
+def test_scoped_save_does_not_relearn_the_same_turn_into_default_scope(args):
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+    messages = [
+        HumanMessage(id="u1", content="请只在本项目保存部署配置"),
+        AIMessage(content="", tool_calls=[{"id": "save", "name": "memory_save", "args": args}]),
+        ToolMessage(content="已保存", tool_call_id="save"),
+        AIMessage(id="a1", content="已保存到本项目"),
+    ]
+    runtime.complete({"messages": messages}, {})
+    assert not any(call["subpath"].startswith("sessions/") for call in transport.calls)
+    messages.extend([HumanMessage(id="u2", content="下一轮"), AIMessage(id="a2", content="继续")])
+    runtime.complete({"messages": messages}, {})
+    assert [call["subpath"] for call in transport.calls].count("sessions/rounds") == 1
+
+
 def test_prepare_injects_l0_l1_and_enforces_scope_and_budget():
     transport = InMemoryMemoryTransport()
     transport.records["mem-fact-2"] = {
