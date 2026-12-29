@@ -235,12 +235,16 @@ class MemoryClient:
         details: str = "",
         memory_type: str = "fact",
         replace_memory_id: str = "",
+        share_scope: str = "auto",
         conditions: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         clean_replace_id = str(replace_memory_id or "").strip()
         if clean_replace_id:
             _validate_memory_id(clean_replace_id)
+        clean_share_scope = str(share_scope or "auto").strip().lower()
+        if clean_share_scope not in {"auto", "local", "shared"}:
+            raise MemoryValidationError(f"share_scope 非法：{share_scope!r}（仅允许 auto / local / shared）")
         if conditions.strip() and memory_type != "experience":
             raise MemoryValidationError("conditions（适用条件）仅允许用于 experience 类型记忆")
         payload: dict[str, Any] = {
@@ -251,6 +255,8 @@ class MemoryClient:
             "conditions": conditions,
             "replace_memory_id": clean_replace_id,
         }
+        if clean_share_scope != "auto":
+            payload["share_scope"] = clean_share_scope
         return self._request("POST", "records", payload, timeout=self._effective_write_timeout)
 
     def forget(self, memory_id: str) -> dict[str, Any]:

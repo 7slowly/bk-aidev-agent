@@ -35,6 +35,7 @@ _MEMORY_ID_SPLIT_RE = re.compile(r"[\s,，;；]+")
 _MAX_READ_IDS = 20
 
 MemoryTypeLiteral = Literal["fact", "user_profile", "experience"]
+ShareScopeLiteral = Literal["auto", "local", "shared"]
 
 ToolAction = Callable[[MemoryClient, dict[str, Any]], tuple[str, dict[str, Any]]]
 ToolRunner = Callable[[str, ToolAction, RunnableConfig | None], tuple[str, dict[str, Any]]]
@@ -50,6 +51,7 @@ __all__ = [
     "MemorySearchArgs",
     "MemoryTypeLiteral",
     "READ_ONLY_TOOL_NAMES",
+    "ShareScopeLiteral",
     "TOOL_NAMES",
     "ToolAction",
     "ToolRunner",
@@ -169,6 +171,10 @@ class MemorySaveArgs(BaseModel):
     memory_type: MemoryTypeLiteral = Field(
         default="fact",
         description="记忆类型：fact（默认）/ user_profile / experience（传 replace_memory_id 时自动沿用原记录类型）",
+    )
+    share_scope: ShareScopeLiteral = Field(
+        default="auto",
+        description="个人共享范围：auto（默认按策略路由）/ local（仅当前助手）/ shared（同空间或同应用跨助手个人共享）",
     )
 
 
@@ -484,6 +490,7 @@ def _build_save_tool(
         details: str = "",
         replace_memory_id: str = "",
         memory_type: MemoryTypeLiteral = "fact",
+        share_scope: ShareScopeLiteral = "auto",
         *,
         config: RunnableConfig,
     ):
@@ -495,6 +502,7 @@ def _build_save_tool(
                 details=details,
                 memory_type=memory_type,
                 replace_memory_id=replace_memory_id,
+                share_scope=share_scope,
                 idempotency_key=key,
             )
             return format_save_result(response), {}

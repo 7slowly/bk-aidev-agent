@@ -30,8 +30,9 @@ class MemoryPromptMiddleware:
         return (
             "如需更多细节，可按需调用 memory_search（检索）、memory_browse（按目录 node_id 与 cursor 浏览）"
             "或 memory_read（按 memory_id 精读详情）；明确要求保存或更新个人记忆时调用 memory_save"
-            "（更新已有个人记忆请传 replace_memory_id），要求删除个人记忆时调用 memory_forget。"
-            "团队记忆（助手团队 / 空间团队）仅可读，不可在对话中修改或覆盖。"
+            "（更新已有个人记忆请传 replace_memory_id；用户希望同空间/同应用其他助手也能读到该个人事实时传 share_scope='shared'），"
+            "要求删除个人记忆时调用 memory_forget。"
+            "团队记忆（助手团队 / 空间团队等）仅可读，不可在对话中修改或覆盖。"
         )
 
     def _inject_context(self, ctx: ProcessorContext, prepared: dict[str, Any]) -> None:

@@ -9,10 +9,11 @@ from typing import Any
 import pytest
 from langchain_core.messages import ToolMessage
 
-from aidev_agent.core.tools.memory_client import MemoryClient
+from aidev_agent.core.tools.memory_client import MemoryClient, MemoryValidationError
 from aidev_agent.core.tools.memory_tools import (
     READ_ONLY_TOOL_NAMES,
     TOOL_NAMES,
+    MemorySaveArgs,
     _compact_record,
     _compact_search_items,
     build_memory_tools,
@@ -252,3 +253,23 @@ def test_format_save_result_distinguishes_skip_and_noop_from_saved():
     assert "记忆未变更" in noop_text
     assert "[m-1]" in noop_text
     assert "已保存" not in noop_text
+
+
+def test_memory_save_share_scope_passthrough_and_flat_schema():
+    """验证 memory_save 仅在显式指定 local/shared 时透传 share_scope，且入参 Schema 保持扁平无 anyOf/null。"""
+    transport = _RecordingTransport()
+    tools = {t.name: t for t in build_memory_tools(run_tool=_make_runner(transport), read_only=False)}
+
+    schema = MemorySaveArgs.model_json_schema()
+    _assert_no_anyof_or_null(schema)
+    assert schema["properties"]["share_scope"]["enum"] == ["auto", "local", "shared"]
+
+    tools["memory_save"].invoke({"summary": "默认落点记忆"})
+    assert "share_scope" not in transport.calls[-1]["payload"]
+
+    tools["memory_save"].invoke({"summary": "同空间共享经验", "memory_type": "experience", "share_scope": "shared"})
+    assert transport.calls[-1]["payload"]["share_scope"] == "shared"
+
+    client = MemoryClient(transport, username="alice", agent_code="demo-agent", timeout=5.0)
+    with pytest.raises(MemoryValidationError):
+        client.save(summary="非法范围", share_scope="global")
