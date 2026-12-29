@@ -1,4 +1,7 @@
-"""记忆协议适配器。每次调用绑定宿主提供的身份，工具无法覆盖。"""
+# -*- coding: utf-8 -*-
+"""独立记忆服务 REST v2 协议适配器。每次调用绑定宿主提供的身份，工具无法覆盖。"""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -24,7 +27,7 @@ def _response_status_code(exc: Exception) -> int | None:
 
 
 def _format_validation_detail(raw: Any) -> str:
-    """将 Django Ninja / Pydantic 422 的 detail 列表格式化为模型易读的字段级错误说明。"""
+    """将框架校验返回的 detail 列表格式化为模型易读的字段级错误说明。"""
     if isinstance(raw, str):
         return raw.strip()
     if isinstance(raw, list):
@@ -64,6 +67,23 @@ def extract_validation_error(exc: Exception) -> str | None:
         except Exception:  # noqa: BLE001 - 非 JSON 错误体回落到状态码提示
             detail = ""
     return (detail.strip() or f"HTTP {code} validation error")[:200]
+
+
+def extract_read_only_record_error(exc: Exception) -> str | None:
+    """识别单条只读/团队记忆拒写错误（HTTP 403 + MEMORY_RECORD_READ_ONLY），避免误触发整用户权限冷却。"""
+    if _response_status_code(exc) != 403:
+        return None
+    response = getattr(exc, "response", None)
+    if response is None or not callable(getattr(response, "json", None)):
+        return None
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 - 非 JSON 错误体按常规 403 处理
+        return None
+    if isinstance(body, dict) and body.get("error_code") == "MEMORY_RECORD_READ_ONLY":
+        msg = str(body.get("message") or "该记忆为只读或团队共享记忆，不可修改或删除").strip()
+        return msg[:200]
+    return None
 
 
 def is_permission_denied_error(exc: Exception) -> bool:
@@ -149,11 +169,18 @@ class MemoryClient:
             timeout=self.timeout if timeout is None else timeout,
         )
 
-    def context(self, max_profiles: int) -> dict[str, Any]:
-        return self._request("POST", "context", {"max_profiles": max_profiles})
+    def context(self, max_profiles: int, max_bytes: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"max_profiles": max_profiles}
+        if max_bytes is not None:
+            payload["max_bytes"] = max_bytes
+        return self._request("POST", "context", payload)
 
     def search(
-        self, query: str, top_k: int, memory_types: list[str] | None = None, layers: list[str] | None = None
+        self,
+        query: str,
+        top_k: int = 5,
+        memory_types: list[str] | None = None,
+        layers: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {"query": query, "top_k": top_k}
         if memory_types:
@@ -165,13 +192,14 @@ class MemoryClient:
     def read(
         self,
         memory_ids: list[str],
-        include_details: bool,
-        max_bytes: int | None,
+        include_details: bool = True,
+        max_bytes: int | None = None,
         *,
         count_as_access: bool = True,
     ) -> dict[str, Any]:
         clean_ids = [_validate_memory_id(mid) for mid in memory_ids]
-        # 未开启引用审计时由精读直接计入访问（count_as_access=True）；开启审计时置为 False 避免与 cite 重复计数
+        if not clean_ids:
+            raise MemoryValidationError("memory_ids 不能为空")
         payload: dict[str, Any] = {
             "memory_ids": clean_ids,
             "include_details": include_details,
@@ -184,34 +212,35 @@ class MemoryClient:
     def browse(
         self,
         *,
-        page: int,
-        page_size: int,
-        bucket_type: str | None,
-        domain_ids: list[str] | None,
-        topic_ids: list[str] | None,
-        snapshot_id: str | None,
+        node_id: str = "",
+        cursor: str = "",
+        page: int = 1,
+        page_size: int = 20,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
-        if domain_ids and topic_ids:
-            raise MemoryValidationError("domain_ids 与 topic_ids 不能同时传入，请按目录层级逐层下钻")
-        filters = {
-            "bucket_type": bucket_type,
-            "domain_ids": domain_ids,
-            "topic_ids": topic_ids,
-            "snapshot_id": snapshot_id,
+        payload: dict[str, Any] = {
+            "node_id": str(node_id or "").strip(),
+            "cursor": str(cursor or "").strip(),
+            "page": page,
+            "page_size": page_size,
         }
-        return self._request(
-            "POST", "catalog/browse", {"page": page, "page_size": page_size, **{k: v for k, v in filters.items() if v}}
-        )
+        if max_bytes is not None:
+            payload["max_bytes"] = max_bytes
+        return self._request("POST", "catalog/browse", payload)
 
-    def write(
+    def save(
         self,
         *,
-        memory_type: str,
         summary: str,
         details: str = "",
+        memory_type: str = "fact",
+        replace_memory_id: str = "",
         conditions: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        clean_replace_id = str(replace_memory_id or "").strip()
+        if clean_replace_id:
+            _validate_memory_id(clean_replace_id)
         if conditions.strip() and memory_type != "experience":
             raise MemoryValidationError("conditions（适用条件）仅允许用于 experience 类型记忆")
         payload: dict[str, Any] = {
@@ -220,24 +249,9 @@ class MemoryClient:
             "summary": summary,
             "details": details,
             "conditions": conditions,
+            "replace_memory_id": clean_replace_id,
         }
         return self._request("POST", "records", payload, timeout=self._effective_write_timeout)
-
-    def update(
-        self,
-        memory_id: str,
-        *,
-        summary: str,
-        details: str | None = None,
-        conditions: str | None = None,
-    ) -> dict[str, Any]:
-        encoded_id = _encode_memory_id(memory_id)
-        payload: dict[str, Any] = {"summary": summary}
-        if details is not None:
-            payload["details"] = details
-        if conditions is not None:
-            payload["conditions"] = conditions
-        return self._request("PATCH", f"records/{encoded_id}", payload, timeout=self._effective_write_timeout)
 
     def forget(self, memory_id: str) -> dict[str, Any]:
         encoded_id = _encode_memory_id(memory_id)
@@ -254,14 +268,19 @@ class MemoryClient:
         user_text: str,
         answer_id: str,
         answer_text: str,
+        *,
+        tool_calls: list[dict[str, str]] | None = None,
     ) -> None:
+        assistant_payload: dict[str, Any] = {"message_id": answer_id, "content": answer_text}
+        if tool_calls:
+            assistant_payload["tool_calls"] = list(tool_calls)
         self._request(
             "POST",
             "sessions/rounds",
             {
                 "session_id": session_id,
                 "user": {"message_id": user_id, "content": user_text},
-                "assistant": {"message_id": answer_id, "content": answer_text},
+                "assistant": assistant_payload,
             },
         )
 

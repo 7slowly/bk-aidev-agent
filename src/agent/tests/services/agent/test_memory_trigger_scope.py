@@ -61,7 +61,7 @@ def test_explicit_memory_write_never_uploads_history(scope_manager):
         memory_settings={"enabled": True},
     )
     tools = {tool.name: tool for tool in runtime.make_tools()}
-    tools["memory_write"].invoke({"memory_type": "fact", "summary": "The user prefers Python"})
+    tools["memory_save"].invoke({"memory_type": "fact", "summary": "The user prefers Python"})
     assert ingested_messages(scope_manager) == []
     write_call = scope_manager.memory_request.call_args
     assert write_call.args == ("POST", "records")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""build_memory_tools 与记忆工具参数模型独立公开接口单测。"""
+"""build_memory_tools、静态固定 5/2 工具扁平 Schema 与紧凑纯文本格式化器单测。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from langchain_core.messages import ToolMessage
 
 from aidev_agent.core.tools.memory_client import MemoryClient
 from aidev_agent.core.tools.memory_tools import (
+    READ_ONLY_TOOL_NAMES,
     TOOL_NAMES,
     _compact_record,
     _compact_search_items,
@@ -19,7 +20,7 @@ from aidev_agent.core.tools.memory_tools import (
 
 
 class _RecordingTransport:
-    """记录请求并返回符合 REST v2 契约的最小响应。"""
+    """记录请求并返回符合纯三维 REST v2 契约的最小响应。"""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -53,12 +54,11 @@ class _RecordingTransport:
                         "record": {
                             "memory_id": "m-1",
                             "memory_type": "fact",
-                            "bucket_type": "user",
                             "summary": "使用 uv 管理依赖",
                         },
                         "composite_score": 0.88,
                         "has_details": True,
-                        "source_label": "[来自本智能体]",
+                        "source_label": "当前助手",
                     }
                 ]
             }
@@ -67,6 +67,8 @@ class _RecordingTransport:
                 "items": [
                     {
                         "memory_id": "m-1",
+                        "source_label": "当前助手",
+                        "memory_type": "fact",
                         "content": "使用 uv 管理依赖",
                         "details": "统一执行 uv run pytest",
                         "conditions": "",
@@ -74,11 +76,38 @@ class _RecordingTransport:
                 ]
             }
         if method == "POST" and subpath == "catalog/browse":
-            return {"snapshot_id": "s-1", "level": "domains", "sections": [], "page": 1, "page_size": 20, "total": 0}
+            return {
+                "snapshot_id": "s-1",
+                "level": "domains",
+                "sections": [
+                    {
+                        "node_id": "app:d-1",
+                        "domain_id": "app:d-1",
+                        "source_label": "当前助手",
+                        "name": "工程规范",
+                        "summary": "常用开发基线",
+                        "topic_count": 2,
+                    }
+                ],
+                "page": 1,
+                "page_size": 20,
+                "total_items": 1,
+                "has_more": True,
+                "next_cursor": "s-1:2",
+                "truncated": False,
+                "stale_snapshot": False,
+                "next_hint": "传入 domain_id 到 node_id 展开主题。",
+            }
         if method == "POST" and subpath == "records":
-            return {"record": {"memory_id": "m-new", **(payload or {})}, "action": "ADD"}
-        if method == "PATCH" and subpath.startswith("records/"):
-            return {"memory_id": "m-1-v2", **(payload or {})}
+            replace_id = (payload or {}).get("replace_memory_id") or ""
+            return {
+                "record": {
+                    "memory_id": "m-replaced" if replace_id else "m-new",
+                    "summary": (payload or {}).get("summary", ""),
+                },
+                "action": "UPDATE" if replace_id else "ADD",
+                "reason": "",
+            }
         if method == "DELETE" and subpath.startswith("records/"):
             return {"memory_id": subpath.split("/", 1)[1], "status": "inactive"}
         raise AssertionError(f"未预期请求: {method} {subpath}")
@@ -91,13 +120,44 @@ def _make_runner(transport: _RecordingTransport):
     def _run_tool(name: str, action, config):
         del name, config
         result, artifact = action(client, ctx)
-        return json.dumps(result, ensure_ascii=False), artifact
+        return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False), artifact
 
     return _run_tool
 
 
+def _assert_no_anyof_or_null(schema: dict[str, Any]) -> None:
+    """递归断言工具入参 JSON Schema 扁平无 anyOf/null。"""
+    assert "anyOf" not in schema
+    assert "oneOf" not in schema
+    assert schema.get("type") != "null"
+    for val in schema.values():
+        if isinstance(val, dict):
+            _assert_no_anyof_or_null(val)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    _assert_no_anyof_or_null(item)
+
+
+def test_five_flat_tools_schemas_have_zero_anyof_null_and_ignore_extra_fields():
+    transport = _RecordingTransport()
+    tools = build_memory_tools(run_tool=_make_runner(transport))
+    assert {t.name for t in tools} == TOOL_NAMES
+    assert len(tools) == 5
+
+    for tool in tools:
+        schema = tool.args_schema.model_json_schema()
+        _assert_no_anyof_or_null(schema)
+        assert tool.args_schema.model_config.get("extra") == "ignore"
+
+    # 只读态固定暴露 2 工具（memory_search + memory_read）
+    ro_tools = build_memory_tools(run_tool=_make_runner(transport), read_only=True)
+    assert {t.name for t in ro_tools} == READ_ONLY_TOOL_NAMES
+    assert len(ro_tools) == 2
+
+
 @pytest.mark.parametrize("count_read_as_access", [True, False])
-def test_build_memory_tools_wires_count_as_access_and_idempotency_key(count_read_as_access):
+def test_build_memory_tools_wires_count_as_access_idempotency_and_plain_text(count_read_as_access):
     transport = _RecordingTransport()
     seen_keys: list[tuple[str, str | None]] = []
 
@@ -116,7 +176,7 @@ def test_build_memory_tools_wires_count_as_access_and_idempotency_key(count_read
     }
     assert set(tools.keys()) == TOOL_NAMES
 
-    # memory_read 透传 count_read_as_access，并返回 memory_hits 证据 artifact
+    # memory_read 兼容逗号分隔字符串与列表，透传 count_as_access，返回紧凑纯文本与 evidence artifact
     read_msg = tools["memory_read"].invoke(
         {"type": "tool_call", "id": "call-read", "name": "memory_read", "args": {"memory_ids": ["m-1"]}}
     )
@@ -124,32 +184,48 @@ def test_build_memory_tools_wires_count_as_access_and_idempotency_key(count_read
     assert transport.calls[-1]["subpath"] == "records/read"
     assert transport.calls[-1]["payload"]["count_as_access"] is count_read_as_access
     assert read_msg.artifact["memory_hits"][0]["details"] == "统一执行 uv run pytest"
+    assert "统一执行 uv run pytest" in read_msg.content
+    assert not read_msg.content.lstrip().startswith("{")
 
-    # memory_write 通过 MemoryWriteTool 自动绑定 tool_call.id 并传入自定义幂等键生成器
-    tools["memory_write"].invoke(
+    # memory_save 通过 MemorySaveTool 自动绑定 tool_call.id 并支持 replace_memory_id 原子替换
+    save_msg = tools["memory_save"].invoke(
         {
             "type": "tool_call",
-            "id": "call-write-1",
-            "name": "memory_write",
-            "args": {"memory_type": "fact", "summary": "偏好简洁输出"},
+            "id": "call-save-1",
+            "name": "memory_save",
+            "args": {
+                "summary": "偏好简洁输出",
+                "memory_type": "fact",
+                "replace_memory_id": "m-old",
+                "hallucinated_extra_key": "ignored",
+            },
         }
     )
-    assert seen_keys == [("sess-1", "call-write-1")]
-    assert transport.calls[-1]["payload"]["idempotency_key"] == "idem-call-write-1"
+    assert seen_keys == [("sess-1", "call-save-1")]
+    assert transport.calls[-1]["payload"]["idempotency_key"] == "idem-call-save-1"
+    assert transport.calls[-1]["payload"]["replace_memory_id"] == "m-old"
+    assert "m-replaced" in save_msg.content
+    assert "UPDATE" in save_msg.content
 
-    # 其余 4 个工具均可独立通过 runner 正常工作
+    # memory_search / memory_browse / memory_forget 全部输出紧凑纯文本
     search_msg = tools["memory_search"].invoke(
         {"type": "tool_call", "id": "call-search", "name": "memory_search", "args": {"query": "uv"}}
     )
     assert search_msg.artifact["memory_hits"][0]["memory_id"] == "m-1"
-    assert json.loads(tools["memory_catalog_browse"].invoke({}))["snapshot_id"] == "s-1"
-    assert json.loads(tools["memory_update"].invoke({"memory_id": "m-1", "summary": "新摘要"}))["memory_id"] == "m-1-v2"
-    assert json.loads(tools["memory_forget"].invoke({"memory_id": "m-1"}))["status"] == "inactive"
+    assert "[m-1]" in search_msg.content
+    assert "有详情" in search_msg.content
+
+    browse_text = tools["memory_browse"].invoke({"node_id": "", "cursor": ""})
+    assert "node_id=app:d-1" in browse_text
+    assert "cursor=s-1:2" in browse_text
+
+    forget_text = tools["memory_forget"].invoke({"memory_id": "m-1"})
+    assert "m-1" in forget_text and "inactive" in forget_text
 
 
 def test_compact_helpers_enforce_budget_and_dedupe():
     rec = _compact_record({"memory_id": "m-1", "memory_type": "fact", "summary": "hello", "extra": "ignored"})
-    assert set(rec.keys()) == {"memory_id", "memory_type", "bucket_type", "source_label", "summary", "conditions"}
+    assert set(rec.keys()) == {"memory_id", "memory_type", "source_label", "summary", "conditions"}
 
     items = [
         {"record": {"memory_id": "m-1", "summary": "123456"}, "composite_score": 0.9, "has_details": True},

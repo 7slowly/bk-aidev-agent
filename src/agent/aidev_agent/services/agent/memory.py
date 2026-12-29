@@ -175,6 +175,10 @@ def automatic_memory(
             else settings.BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT
         )
         enable_reference_audit = _resolve_bool_setting(raw_enable_audit, default=False)
+        read_only = _resolve_bool_setting(
+            memory_settings.get("read_only") if memory_settings is not None else None,
+            default=False,
+        )
 
         records = [record.model_dump() if hasattr(record, "model_dump") else record for record in history or []]
         snapshot = current_input(records, messages, session_id)
@@ -189,6 +193,7 @@ def automatic_memory(
             lambda config: context,
             transport=manager,
             enable_reference_audit=enable_reference_audit,
+            read_only=read_only,
             best_effort=True,
             request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
             write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),

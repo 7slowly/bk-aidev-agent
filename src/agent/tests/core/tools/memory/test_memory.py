@@ -1,4 +1,5 @@
-"""MemoryRuntime 与 MemoryTransport 接缝的接口级与安全回归测试。"""
+# -*- coding: utf-8 -*-
+"""MemoryRuntime 与 MemoryTransport 接缝的接口级、Turn-0 L0 冻结、工具过程采集与安全回归测试。"""
 
 from __future__ import annotations
 
@@ -13,20 +14,20 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from pydantic import ValidationError
 
 from aidev_agent.core.graphs.react.graph import ReActAgentBuilder
 from aidev_agent.core.graphs.react.memory_middleware import MemoryPromptMiddleware
 from aidev_agent.core.nodes.model.context_assembly import ContextAssembly
 from aidev_agent.core.nodes.model.pydantic_models import ProcessorContext, PromptSlots
 from aidev_agent.core.tools.memory import (
+    READ_ONLY_TOOL_NAMES,
     TOOL_NAMES,
     FailureCooldown,
-    MemoryCatalogBrowseArgs,
+    MemoryBrowseArgs,
     MemoryReadArgs,
     MemoryRuntime,
+    MemorySaveArgs,
     MemoryTransport,
-    MemoryWriteArgs,
     audit_model,
     is_complete_ai_message,
 )
@@ -40,7 +41,7 @@ class MemoryDisabled(Exception):
 
 
 class InMemoryMemoryTransport:
-    """满足 MemoryTransport 协议且贴合真实 `src/memory` REST v2 schema 的内存测试适配器。"""
+    """满足 MemoryTransport 协议且贴合真实 `src/memory` 纯三维 REST v2 契约的内存测试适配器。"""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -49,24 +50,23 @@ class InMemoryMemoryTransport:
                 "memory_id": "mem-prof-1",
                 "memory_type": "user_profile",
                 "summary": "偏好简体中文、简洁列表回答",
-                "bucket_type": "user",
-                "source_label": "[个人偏好]",
+                "source_label": "空间画像",
             }
         ]
-        self.catalog_text: str = "- preferences (1)\n- shared/runbooks (1)"
+        self.catalog_text: str = "- 偏好与约束 [node_id=app:d-pref] (1)"
         self.records: dict[str, dict] = {
             "mem-fact-1": {
                 "memory_id": "mem-fact-1",
                 "memory_type": "fact",
                 "summary": "默认使用 Python 3.11 + uv，数据库基线 MySQL 5.7",
                 "details": "完整细节：本机开发与测试统一 Python 3.11 + uv，MySQL 5.7 端口 3307。",
-                "bucket_type": "user",
-                "source_label": "[来自本智能体]",
+                "source_label": "当前助手",
                 "composite_score": 0.92,
             }
         }
         self.cited: list[str] = []
         self.ingested: list[dict] = []
+        self.ingested_rounds: list[dict] = []
         self.fail_on: dict[str, Exception] = {}
 
     def memory_request(
@@ -103,19 +103,34 @@ class InMemoryMemoryTransport:
                         "record": rec,
                         "composite_score": rec.get("composite_score", 0.9),
                         "has_details": bool(rec.get("details")),
-                        "source_label": rec.get("source_label", "[来自本智能体]"),
+                        "source_label": rec.get("source_label", "当前助手"),
                     }
                     for rec in self.records.values()
                 ]
             }
         if method == "POST" and subpath == "catalog/browse":
+            node_id = (payload or {}).get("node_id") or ""
             return {
                 "snapshot_id": "snap-1",
-                "level": "domains",
-                "sections": [{"section_id": "sec-1", "name": "preferences", "memory_count": 1}],
+                "level": "topics" if node_id else "domains",
+                "sections": [
+                    {
+                        "node_id": "app:d-pref",
+                        "domain_id": "app:d-pref",
+                        "name": "偏好与约束",
+                        "source_label": "当前助手",
+                        "summary": "个人习惯",
+                        "topic_count": 1,
+                    }
+                ],
                 "page": (payload or {}).get("page", 1),
                 "page_size": (payload or {}).get("page_size", 20),
-                "total": 1,
+                "total_items": 1,
+                "has_more": False,
+                "next_cursor": "",
+                "truncated": False,
+                "stale_snapshot": False,
+                "next_hint": "传入 domain_id 到 node_id 展开主题。",
             }
         if method == "POST" and subpath == "records/read":
             ids = (payload or {}).get("memory_ids") or []
@@ -123,23 +138,27 @@ class InMemoryMemoryTransport:
                 "items": [
                     {
                         "memory_id": mid,
+                        "source_label": self.records[mid].get("source_label", "当前助手"),
+                        "memory_type": self.records[mid].get("memory_type", "fact"),
                         "content": self.records[mid]["summary"],
-                        "details": self.records[mid].get("details"),
+                        "details": self.records[mid].get("details") or "",
+                        "conditions": self.records[mid].get("conditions") or "",
                     }
                     for mid in ids
                     if mid in self.records
                 ]
             }
         if method == "POST" and subpath == "records":
+            replace_id = str((payload or {}).get("replace_memory_id") or "").strip()
             new_id = f"mem-new-{len(self.records) + 1}"
             rec = {"memory_id": new_id, **(payload or {})}
+            if replace_id and replace_id in self.records:
+                self.records.pop(replace_id, None)
+                action = "UPDATE"
+            else:
+                action = "ADD"
             self.records[new_id] = rec
-            return {"record": rec, "action": "ADD", "reason": "", "catalog_rebuild_scheduled": True}
-        if method == "PATCH" and subpath.startswith("records/"):
-            mid = subpath.split("/", 1)[1]
-            new_id = f"{mid}-edited"
-            self.records[new_id] = {**self.records[mid], **(payload or {}), "memory_id": new_id}
-            return self.records[new_id]
+            return {"record": rec, "action": action, "reason": "", "catalog_rebuild_scheduled": True}
         if method == "DELETE" and subpath.startswith("records/"):
             mid = subpath.split("/", 1)[1]
             self.records.pop(mid, None)
@@ -149,6 +168,7 @@ class InMemoryMemoryTransport:
             self.cited.append(mid)
             return {"cited": True, "memory_id": mid}
         if method == "POST" and subpath == "sessions/rounds":
+            self.ingested_rounds.append(dict(payload or {}))
             for role in ("user", "assistant"):
                 self.ingested.append({"session_id": payload["session_id"], "role": role, **payload[role]})
             return {"buffered": True}
@@ -171,6 +191,7 @@ def _make_runtime(
     ctx: dict | None = None,
     reference_model=None,
     enable_reference_audit: bool = False,
+    read_only: bool = False,
     cooldown: FailureCooldown | None = None,
     best_effort: bool = True,
     max_memories: int = 5,
@@ -192,6 +213,7 @@ def _make_runtime(
         transport=transport,
         reference_model=reference_model,
         enable_reference_audit=enable_reference_audit,
+        read_only=read_only,
         cooldown=cooldown,
         best_effort=best_effort,
         max_memories=max_memories,
@@ -212,17 +234,21 @@ def test_in_memory_transport_satisfies_protocol():
         bad_runtime.prepare({"messages": [HumanMessage(content="hi")]}, {})
 
 
-def test_all_six_tools_dispatch_through_transport_seam():
+def test_all_five_flat_tools_dispatch_and_return_compact_plain_text():
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
     tools = {tool.name: tool for tool in runtime.make_tools()}
     assert set(tools.keys()) == TOOL_NAMES
 
-    # 1. memory_search 返回 content + memory_hits artifact（含 composite_score 与 has_details）
+    # 只读模式固定仅暴露 2 个工具
+    ro_runtime = _make_runtime(transport, read_only=True)
+    assert {t.name for t in ro_runtime.make_tools()} == READ_ONLY_TOOL_NAMES
+
+    # 1. memory_search 返回紧凑纯文本 + memory_hits artifact
     search_msg = tools["memory_search"].invoke(
         {
             "name": "memory_search",
-            "args": {"query": "Python 版本", "memory_types": ["fact"], "top_k": 3},
+            "args": {"query": "Python 版本", "top_k": 3},
             "id": "call-search",
             "type": "tool_call",
         }
@@ -230,62 +256,143 @@ def test_all_six_tools_dispatch_through_transport_seam():
     assert isinstance(search_msg, ToolMessage)
     first_hit = search_msg.artifact["memory_hits"][0]
     assert first_hit["memory_id"] == "mem-fact-1"
-    assert first_hit["source_label"] == "[来自本智能体]"
+    assert first_hit["source_label"] == "当前助手"
     assert first_hit["score"] == 0.92
     assert first_hit["has_details"] is True
+    assert "[mem-fact-1]" in search_msg.content
+    assert not search_msg.content.lstrip().startswith("{")
 
-    # 2. memory_catalog_browse（真实 CatalogBrowseOut 契约）
-    cat = json.loads(tools["memory_catalog_browse"].invoke({"bucket_type": "shared", "page": 1, "page_size": 10}))
-    assert cat["snapshot_id"] == "snap-1"
-    assert cat["level"] == "domains"
-    assert cat["sections"][0]["name"] == "preferences"
+    # 2. memory_browse（统一 node_id + cursor）
+    browse_text = tools["memory_browse"].invoke({"node_id": "", "cursor": ""})
+    assert "偏好与约束" in browse_text
+    assert "node_id=app:d-pref" in browse_text
 
-    # 3. memory_read
-    read = json.loads(tools["memory_read"].invoke({"memory_ids": ["mem-fact-1"]}))
-    assert "MySQL 5.7" in read["items"][0]["details"]
+    # 3. memory_read（支持字符串、逗号分隔与列表）
+    read_text_str = tools["memory_read"].invoke({"memory_ids": "mem-fact-1"})
+    assert "MySQL 5.7" in read_text_str
+    read_text_list = tools["memory_read"].invoke({"memory_ids": ["mem-fact-1"]})
+    assert "MySQL 5.7" in read_text_list
 
-    # 4. memory_write（不含 visibility_scope，可见性由控制面统一决定）
-    created = json.loads(
-        tools["memory_write"].invoke(
-            {
-                "memory_type": "experience",
-                "summary": "Helm 变更先过 dry-run",
-                "details": "每次修改 values.yaml 前执行 helm template dry-run",
-                "conditions": "修改 Helm values 时",
-            }
-        )
+    # 4. memory_save（新增 + replace_memory_id 原子替换）
+    created_text = tools["memory_save"].invoke(
+        {
+            "memory_type": "experience",
+            "summary": "Helm 变更先过 dry-run",
+            "details": "每次修改 values.yaml 前执行 helm template dry-run",
+        }
     )
-    mid = created["record"]["memory_id"]
-    assert "visibility_scope" not in transport.records[mid]
-    assert "visibility_agent_ids" not in transport.records[mid]
+    assert "ADD" in created_text
+    created_id = next(mid for mid in transport.records if mid.startswith("mem-new-"))
 
-    # 5. memory_update
-    updated = json.loads(tools["memory_update"].invoke({"memory_id": mid, "summary": "Helm 变更必须先过 dry-run"}))
-    assert updated["summary"] == "Helm 变更必须先过 dry-run"
-    assert updated["memory_id"] != mid
-    assert updated["details"] == created["record"]["details"]
-    mid = updated["memory_id"]
+    replaced_text = tools["memory_save"].invoke(
+        {
+            "memory_type": "experience",
+            "summary": "Helm 变更必须先过 dry-run",
+            "replace_memory_id": created_id,
+        }
+    )
+    assert "UPDATE" in replaced_text
+    assert created_id not in transport.records
+    replaced_id = next(mid for mid in transport.records if mid.startswith("mem-new-"))
 
-    # 6. memory_forget（真实 DELETE 响应 {memory_id, status: "inactive"}）
-    deleted = json.loads(tools["memory_forget"].invoke({"memory_id": mid}))
-    assert deleted == {"memory_id": mid, "status": "inactive"}
-    assert mid not in transport.records
-
-
-def test_write_args_rejects_and_hides_visibility_scope():
-    assert "visibility_scope" not in MemoryWriteArgs.model_fields
-    assert "visibility_agent_ids" not in MemoryWriteArgs.model_fields
-    with pytest.raises(ValidationError):
-        MemoryWriteArgs(memory_type="fact", summary="secret", visibility_scope="space")
-    with pytest.raises(ValidationError):
-        MemoryWriteArgs(memory_type="fact", summary="secret", visibility_agent_ids=["peer-a"])
+    # 5. memory_forget
+    deleted_text = tools["memory_forget"].invoke({"memory_id": replaced_id})
+    assert replaced_id in deleted_text and "inactive" in deleted_text
+    assert replaced_id not in transport.records
 
 
-def test_catalog_browse_args_rejects_simultaneous_domain_and_topic_ids():
-    with pytest.raises(ValidationError, match="domain_ids"):
-        MemoryCatalogBrowseArgs(domain_ids=["d-1"], topic_ids=["t-1"])
-    assert MemoryCatalogBrowseArgs(domain_ids=["d-1"]).domain_ids == ["d-1"]
-    assert MemoryCatalogBrowseArgs(topic_ids=["t-1"]).topic_ids == ["t-1"]
+def test_flat_args_ignore_extra_fields_and_hide_visibility_scope():
+    assert "visibility_scope" not in MemorySaveArgs.model_fields
+    assert "visibility_agent_ids" not in MemorySaveArgs.model_fields
+    parsed = MemorySaveArgs(memory_type="fact", summary="ok", visibility_scope="space", unknown_field="ignored")
+    assert parsed.summary == "ok"
+    assert not hasattr(parsed, "visibility_scope")
+    assert MemoryBrowseArgs().node_id == ""
+    assert MemoryBrowseArgs().cursor == ""
+    assert MemoryReadArgs(memory_ids=["m1", "m2"]).memory_ids == "m1,m2"
+
+
+def test_turn_0_l0_freeze_preserves_kv_prefix_cache_across_multi_turn_session():
+    """同一会话仅在首轮拉取并冻结 L0 快照，后续轮次复用冻结 L0 且跳过重复 POST context。"""
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+
+    # Turn 0：首次 prepare 拉取 L0 + L1 并冻结 L0
+    state_t0 = {"messages": [HumanMessage(id="u-1", content="第一轮提问")]}
+    state_t0.update(runtime.prepare(state_t0, {}))
+    assert [c["subpath"] for c in transport.calls if c["subpath"] == "context"] == ["context"]
+    assert state_t0["memory"]["profiles"][0]["summary"] == "偏好简体中文、简洁列表回答"
+
+    # 服务端数据在会话中途变化，Turn 1 不得重拉或改动 L0（保证 system 前缀字节不变）
+    transport.profiles = [
+        {
+            "memory_id": "mem-prof-2",
+            "memory_type": "user_profile",
+            "summary": "中途变更的画像",
+            "source_label": "空间画像",
+        }
+    ]
+    transport.catalog_text = "- 变更后的目录"
+
+    state_t1 = {
+        "messages": [
+            HumanMessage(id="u-1", content="第一轮提问"),
+            AIMessage(id="a-1", content="第一轮回答"),
+            HumanMessage(id="u-2", content="第二轮提问"),
+        ]
+    }
+    state_t1.update(runtime.prepare(state_t1, {}))
+    assert len([c for c in transport.calls if c["subpath"] == "context"]) == 1
+    assert state_t1["memory"]["profiles"] == state_t0["memory"]["profiles"]
+    assert state_t1["memory"]["catalog_text"] == state_t0["memory"]["catalog_text"]
+    assert len([c for c in transport.calls if c["subpath"] == "search"]) == 2
+
+    # 新会话（不同 session_id）独立拉取最新 L0
+    runtime_new_sess = _make_runtime(transport, ctx={"session_id": "sess-2"})
+    state_s2 = {"messages": [HumanMessage(id="u-s2", content="新会话")]}
+    state_s2.update(runtime_new_sess.prepare(state_s2, {}))
+    assert state_s2["memory"]["profiles"][0]["summary"] == "中途变更的画像"
+
+
+def test_ingest_round_collects_non_memory_tool_calls_and_filters_memory_tools():
+    """_ingest_round 须采集本轮业务工具调用参数与结果并过滤全部记忆工具。"""
+    transport = InMemoryMemoryTransport()
+    runtime = _make_runtime(transport)
+
+    messages = [
+        HumanMessage(id="u-old", content="上一轮"),
+        AIMessage(
+            id="a-old-tc",
+            content="",
+            tool_calls=[{"id": "tc-old", "name": "legacy_tool", "args": {"k": "old"}}],
+        ),
+        ToolMessage(content="old result", tool_call_id="tc-old"),
+        AIMessage(id="a-old", content="上一轮回复"),
+        HumanMessage(id="u-cur", content="帮我排查订单超时"),
+        AIMessage(
+            id="a-tc-1",
+            content="",
+            tool_calls=[
+                {"id": "tc-mem", "name": "memory_search", "args": {"query": "订单超时"}},
+                {"id": "tc-biz", "name": "query_order_logs", "args": {"order_id": "ORD-42", "limit": 5}},
+                {"id": "tc-save", "name": "memory_save", "args": {"summary": "不应被再提取"}},
+            ],
+        ),
+        ToolMessage(content="检索到 1 条记忆", tool_call_id="tc-mem"),
+        ToolMessage(content="ERROR 504 upstream gateway timeout on shard-3", tool_call_id="tc-biz"),
+        ToolMessage(content="已保存记忆", tool_call_id="tc-save"),
+        AIMessage(id="a-cur", content="排查完毕：shard-3 网关 504 超时。"),
+    ]
+    runtime.complete({"messages": messages}, {})
+
+    assert len(transport.ingested_rounds) == 1
+    assistant_payload = transport.ingested_rounds[0]["assistant"]
+    tool_calls = assistant_payload["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["tool_call_id"] == "tc-biz"
+    assert tool_calls[0]["tool_name"] == "query_order_logs"
+    assert '"order_id": "ORD-42"' in tool_calls[0]["arguments_text"]
+    assert "shard-3" in tool_calls[0]["result_text"]
 
 
 def test_prepare_injects_l0_l1_and_enforces_scope_and_budget():
@@ -294,7 +401,6 @@ def test_prepare_injects_l0_l1_and_enforces_scope_and_budget():
         "memory_id": "mem-fact-2",
         "memory_type": "fact",
         "summary": "x" * 300,
-        "bucket_type": "user",
         "details": "detail text",
     }
     runtime = _make_runtime(transport, max_memories=1, max_context_chars=200)
@@ -307,7 +413,7 @@ def test_prepare_injects_l0_l1_and_enforces_scope_and_budget():
     assert prepared is not None
     assert len(prepared["profiles"]) == 1
     assert prepared["profiles"][0]["memory_type"] == "user_profile"
-    assert "preferences" in prepared["catalog_text"]
+    assert "偏好与约束" in prepared["catalog_text"]
     assert len(prepared["hits"]) == 1
     assert prepared["hits"][0]["memory_id"] == "mem-fact-1"
 
@@ -342,15 +448,16 @@ def test_multimodal_human_message_loads_l0_and_l1_and_ingests_text():
     assert transport.ingested[0]["role"] == "user"
     assert transport.ingested[0]["content"] == "帮我看下这张图的 MySQL 版本"
 
-    # 纯图无文本消息：仍须加载 L0 画像，仅跳过空查询 L1
+    # 新会话纯图无文本消息：仍须加载 L0 画像，仅跳过空查询 L1
     transport.calls.clear()
+    runtime2 = _make_runtime(transport, ctx={"session_id": "sess-mm-img"})
     img_only = HumanMessage(
         id="u-mm-2",
         content=[{"type": "image_url", "image_url": {"url": "https://example.com/b.png"}}],
     )
     state2 = {"messages": [img_only]}
-    state2.update(runtime.prepare(state2, {}))
-    prepared2 = runtime.prepared_context(state2, {})
+    state2.update(runtime2.prepare(state2, {}))
+    prepared2 = runtime2.prepared_context(state2, {})
     assert prepared2 is not None
     assert len(prepared2["profiles"]) == 1
     assert prepared2["hits"] == []
@@ -378,7 +485,7 @@ def test_prefetch_cooldown_does_not_suppress_completed_turns():
     runtime.complete({"messages": [HumanMessage(id="u-1", content="Hi"), AIMessage(id="a-1", content="Hello")]}, {})
     assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
 
-    # 重置冷却后恢复
+    # 重置冷却后恢复（首轮失败不冻结空 L0，恢复后立即正常加载）
     cooldown.clear()
     transport.fail_on.clear()
     third = runtime.prepare(state, {})
@@ -404,7 +511,7 @@ def test_l1_search_failure_keeps_loaded_profile_and_does_not_poison_future_l0():
     assert state["memory"]["profiles"][0]["memory_id"] == "mem-prof-1"
     assert not state["memory"]["hits"]
 
-    # L1 局部失败不得毒化冷却表：下一轮仍能正常加载 L0 与恢复后的 L1
+    # L1 局部失败不得毒化冷却表：下一轮复用冻结 L0 并正常恢复 L1
     transport.fail_on.clear()
     state2 = {"messages": [HumanMessage(id="u-2", content="再次查询环境")]}
     state2.update(runtime.prepare(state2, {}))
@@ -458,6 +565,30 @@ def test_permission_denial_suppresses_prepare_complete_and_tools_with_clear_mess
     assert transport2.ingested == []
 
 
+def test_read_only_team_record_403_never_trips_global_permission_cooldown():
+    """单条只读/团队记忆返回 403 MEMORY_RECORD_READ_ONLY 时，仅提示不可变更，绝不连带抑制后续正常读写。"""
+    transport = InMemoryMemoryTransport()
+    ro_err = RuntimeError("read-only team record")
+    ro_err.response = SimpleNamespace(
+        status_code=403,
+        json=lambda: {
+            "error_code": "MEMORY_RECORD_READ_ONLY",
+            "message": "团队共享记忆在对话运行态仅支持只读召回，禁止修改或删除",
+        },
+    )
+    transport.fail_on["records/mem-team-1"] = ro_err
+    runtime = _make_runtime(transport, permission_cooldown_seconds=60.0)
+    tools = {t.name: t for t in runtime.make_tools()}
+
+    msg = tools["memory_forget"].invoke({"memory_id": "mem-team-1"})
+    assert "仅可读" in msg and "团队共享记忆" in msg
+
+    # 紧接着调用 memory_search 必须畅通，不能被误拉黑 60 秒
+    search_res = tools["memory_search"].invoke({"query": "Python"})
+    assert "mem-fact-1" in search_res
+    assert "not permitted" not in search_res
+
+
 def test_client_validation_error_never_trips_cooldown_and_formats_ninja_422():
     transport = InMemoryMemoryTransport()
     err_422 = RuntimeError("unprocessable")
@@ -482,8 +613,8 @@ def test_client_validation_error_never_trips_cooldown_and_formats_ninja_422():
 
     # 工具端正确格式化 Django Ninja 422 detail 列表为可读字段提示
     transport.fail_on["records"] = err_422
-    write_tool = next(t for t in runtime.make_tools() if t.name == "memory_write")
-    hint = write_tool.invoke({"memory_type": "fact", "summary": "ok"})
+    save_tool = next(t for t in runtime.make_tools() if t.name == "memory_save")
+    hint = save_tool.invoke({"memory_type": "fact", "summary": "ok"})
     assert "input invalid" in hint
     assert "summary: String should have at least 1 character" in hint
     assert "memory_type: Input should be" in hint
@@ -496,13 +627,15 @@ def test_client_validation_error_never_trips_cooldown_and_formats_ninja_422():
         ("f-string", "{memory_l0_context}", "{memory_l1_context}"),
     ],
 )
-def test_prompt_middleware_places_l0_in_system_and_l1_in_human_with_fallback(template_format, l0_marker, l1_marker):
+def test_prompt_middleware_places_plain_text_l0_in_system_and_l1_in_human_with_fallback(
+    template_format, l0_marker, l1_marker
+):
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
     state = {"messages": [HumanMessage(id="u-1", content="MySQL 版本")]}
     state.update(runtime.prepare(state, {}))
 
-    # 存在 human 槽位时：L0 留驻静态 system，动态 L1 注入 human 槽位保护 KV prefix cache
+    # 存在 human 槽位时：L0 留驻静态 system，动态 L1 注入 human 槽位且采用紧凑纯文本（非原始 JSON）
     ctx = ProcessorContext(
         state=state,
         config={},
@@ -520,8 +653,12 @@ def test_prompt_middleware_places_l0_in_system_and_l1_in_human_with_fallback(tem
     assert l0_marker in ctx.prompt_slots.system
     assert l1_marker not in ctx.prompt_slots.system
     assert l1_marker in ctx.prompt_slots.human
-    assert "mem-prof-1" in ctx.variables["memory_l0_context"]
-    assert "mem-fact-1" in ctx.variables["memory_l1_context"]
+    assert "memory_save" in ctx.prompt_slots.system
+    assert "团队记忆" in ctx.prompt_slots.system
+    assert "[mem-prof-1]" in ctx.variables["memory_l0_context"]
+    assert not ctx.variables["memory_l0_context"].lstrip().startswith("[")
+    assert "[mem-fact-1]" in ctx.variables["memory_l1_context"]
+    assert not ctx.variables["memory_l1_context"].lstrip().startswith("[")
 
     # 无 human 槽位时回落到 system 末尾，确保不丢失 L1
     ctx_no_human = SimpleNamespace(
@@ -634,7 +771,7 @@ def test_default_runtime_skips_reference_audit_and_still_ingests_round():
 
 def test_l0_profiles_alone_never_trigger_reference_model_audit():
     transport = InMemoryMemoryTransport()
-    transport.records.clear()  # 无 L1 检索命中，仅保留 L0 profiles
+    transport.records.clear()
     auditor = MagicMock()
     runtime = _make_runtime(transport, reference_model=auditor, enable_reference_audit=True)
 
@@ -729,7 +866,6 @@ def test_base_resource_manager_memory_request_hardening():
 
     manager = _StubResourceManager(tenant_id="t-1")
 
-    # 严格请求头白名单：放行追踪/语言头，剔除伪造身份/提权/JWT 头，强制覆写权威身份头
     res_post = manager.memory_request(
         "POST",
         "/search",
@@ -741,6 +877,7 @@ def test_base_resource_manager_memory_request_hardening():
             "traceparent": "00-abc-def-01",
             "Accept-Language": "zh-CN",
             "X-BKAIDEV-USER": "mallory",
+            "X-Memory-Team-Write": "1",
             "X-Memory-Admin-Agent-Mode": "true",
             "X-Bkapi-JWT": "forged-jwt",
             "x-memory-end-user-id": "mallory",
@@ -764,7 +901,6 @@ def test_base_resource_manager_memory_request_hardening():
     }
     assert post_kwargs["timeout"] == 3.0
 
-    # 认证头严禁由调用方透传（大小写不敏感）
     for forbidden_auth in ("X-Bkapi-Authorization", "x-bkapi-authorization", "Authorization", "authorization"):
         with pytest.raises(ValueError, match="authorization"):
             manager.memory_request("GET", "context", username="alice", headers={forbidden_auth: "forged"})
@@ -776,7 +912,6 @@ def test_base_resource_manager_memory_request_hardening():
     with pytest.raises(ValueError, match="Unsupported"):
         manager.memory_request("PUT", "records/1", username="alice")
 
-    # _unwrap_memory_response 对 result=False 显式抛 RuntimeError
     api.memory_v2_post.return_value = {"result": False, "data": {}}
     with pytest.raises(RuntimeError, match="Memory request failed"):
         manager.memory_request("POST", "context", username="alice")
@@ -803,7 +938,9 @@ def test_base_resource_manager_memory_request_hardening():
         "api-keys",
         "api-keys/1",
         "buckets/b1",
+        "scopes/s1",
         "outbox/events",
+        "team/records",
         "%61dmin/users",
     ],
 )
@@ -841,8 +978,9 @@ def test_memory_client_rejects_malicious_memory_ids_across_endpoints(bad_id):
 
     with pytest.raises(MemoryValidationError):
         client.read([bad_id], True, None)
-    with pytest.raises(MemoryValidationError):
-        client.update(bad_id, summary="x")
+    if bad_id:
+        with pytest.raises(MemoryValidationError):
+            client.save(summary="x", replace_memory_id=bad_id)
     with pytest.raises(MemoryValidationError):
         client.forget(bad_id)
     with pytest.raises(MemoryValidationError):
@@ -876,7 +1014,6 @@ def test_react_builder_full_graph_does_not_mutate_runtime_and_prefers_fast_llm()
     )
     graph, config = builder.build()
 
-    # build() 不得原地改写共享 runtime.reference_model
     assert runtime.reference_model is None
 
     result = graph.invoke({"messages": [HumanMessage(id="q-1", content="按我的环境偏好配置")]}, config)
@@ -887,7 +1024,6 @@ def test_react_builder_full_graph_does_not_mutate_runtime_and_prefers_fast_llm()
     assert [item["role"] for item in transport.ingested] == ["user", "assistant"]
     assert time.monotonic() > 0
 
-    # 未配置 fast_llm 时优先选用 non_thinking_llm，且仍不改写共享 runtime
     builder_nt = ReActAgentBuilder().set_llm(main_llm).set_non_thinking_llm(non_thinking_llm).enable_memory(runtime)
     assert builder_nt._resolve_memory_reference_model() is non_thinking_llm
     assert runtime.reference_model is None
@@ -926,7 +1062,7 @@ def test_memory_read_count_as_access_matches_reference_audit_mode():
     transport_default = InMemoryMemoryTransport()
     default_runtime = _make_runtime(transport_default)
     read_default = next(t for t in default_runtime.make_tools() if t.name == "memory_read")
-    read_default.invoke({"memory_ids": ["mem-fact-1"]})
+    read_default.invoke({"memory_ids": "mem-fact-1"})
     assert transport_default.calls[-1]["subpath"] == "records/read"
     assert transport_default.calls[-1]["payload"]["count_as_access"] is True
 
@@ -944,7 +1080,7 @@ def test_agent_reads_are_evidence_only_and_adoption_is_counted_once(adopted):
     runtime = _make_runtime(transport, enable_reference_audit=True)
     read = next(t for t in runtime.make_tools() if t.name == "memory_read")
     mid = "mem-fact-1"
-    tool_msg = read.invoke({"type": "tool_call", "name": "memory_read", "id": "read1", "args": {"memory_ids": [mid]}})
+    tool_msg = read.invoke({"type": "tool_call", "name": "memory_read", "id": "read1", "args": {"memory_ids": mid}})
     assert transport.calls[-1]["payload"]["count_as_access"] is False
     assert tool_msg.artifact["memory_hits"][0]["details"] == transport.records[mid]["details"]
     assert not transport.cited
@@ -953,27 +1089,19 @@ def test_agent_reads_are_evidence_only_and_adoption_is_counted_once(adopted):
     assert transport.cited == ([mid] if adopted else [])
 
 
-def test_explicit_empty_details_are_not_omitted():
-    transport = InMemoryMemoryTransport()
-    runtime = _make_runtime(transport)
-    update = next(t for t in runtime.make_tools() if t.name == "memory_update")
-    update.invoke({"memory_id": "mem-fact-1", "summary": "新内容", "details": ""})
-    assert transport.calls[-1]["payload"]["details"] == ""
-
-
 def test_tool_call_replay_and_cross_turn_call_0_idempotency():
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
-    write = next(tool for tool in runtime.make_tools() if tool.name == "memory_write")
-    assert "idempotency_key" not in write.args
+    save = next(tool for tool in runtime.make_tools() if tool.name == "memory_save")
+    assert "idempotency_key" not in save.args
 
     # 同轮重放相同 call_id 产生相同幂等键；不同 call_id 产生不同键
     for call_id in ["call-a", "call-a", "call-b"]:
-        write.invoke(
+        save.invoke(
             {
                 "type": "tool_call",
                 "id": call_id,
-                "name": "memory_write",
+                "name": "memory_save",
                 "args": {"memory_type": "fact", "summary": "project name"},
             },
             config={"run_id": "run-1"},
@@ -983,12 +1111,12 @@ def test_tool_call_replay_and_cross_turn_call_0_idempotency():
 
     # 跨轮重置 tool_call.id="call_0" 时（run_id 或轮次变化）必须产生不同幂等键，避免永久 HTTP 409
     transport.calls.clear()
-    write.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_write", "args": {"memory_type": "fact", "summary": "t1"}},
+    save.invoke(
+        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "t1"}},
         config={"run_id": "run-turn-1"},
     )
-    write.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_write", "args": {"memory_type": "fact", "summary": "t2"}},
+    save.invoke(
+        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "t2"}},
         config={"run_id": "run-turn-2"},
     )
     turn1_key, turn2_key = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
@@ -997,17 +1125,17 @@ def test_tool_call_replay_and_cross_turn_call_0_idempotency():
     # 无 run_id 时通过 prepare() 轮次推进同样区分跨轮 call_0，且同轮重试保持一致
     transport.calls.clear()
     runtime.prepare({"messages": [HumanMessage(content="保存")]}, {})
-    write.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_write", "args": {"memory_type": "fact", "summary": "a"}}
+    save.invoke(
+        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "a"}}
     )
-    write.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_write", "args": {"memory_type": "fact", "summary": "a"}}
+    save.invoke(
+        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "a"}}
     )
     runtime.prepare(
         {"messages": [HumanMessage(content="保存"), AIMessage(content="好"), HumanMessage(content="保存")]}, {}
     )
-    write.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_write", "args": {"memory_type": "fact", "summary": "b"}}
+    save.invoke(
+        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "b"}}
     )
     p_t1, p_t1_retry, p_t2 = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
     assert p_t1 == p_t1_retry and p_t1 != p_t2
@@ -1017,15 +1145,15 @@ def test_async_tool_call_replay_keeps_request_identity():
     """异步 LangGraph ainvoke 同样须保留 tool_call.id 与 run_id 派生的幂等键。"""
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
-    write = next(tool for tool in runtime.make_tools() if tool.name == "memory_write")
+    save = next(tool for tool in runtime.make_tools() if tool.name == "memory_save")
 
     async def _run():
         for call_id in ["async-call-a", "async-call-a", "async-call-b"]:
-            await write.ainvoke(
+            await save.ainvoke(
                 {
                     "type": "tool_call",
                     "id": call_id,
-                    "name": "memory_write",
+                    "name": "memory_save",
                     "args": {"memory_type": "fact", "summary": "async fact"},
                 },
                 config={"run_id": "async-run-1"},
@@ -1053,20 +1181,19 @@ def test_ingest_round_fallback_ids_distinguish_repeated_phrases_across_turns():
 
 
 def test_read_write_timeouts_are_split_and_validated():
-    """读写超时独立分档：查询沿用 request_timeout，写入/更新使用 write_timeout。"""
+    """读写超时独立分档：查询沿用 request_timeout，写入/替换使用 write_timeout。"""
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport, request_timeout=4.0, write_timeout=18.0)
     assert runtime.reference_timeout == 2.0
 
     tools = {t.name: t for t in runtime.make_tools()}
     tools["memory_search"].invoke({"query": "env"})
-    tools["memory_write"].invoke({"memory_type": "fact", "summary": "split timeout"})
-    tools["memory_update"].invoke({"memory_id": "mem-fact-1", "summary": "updated"})
+    tools["memory_save"].invoke({"memory_type": "fact", "summary": "split timeout"})
+    tools["memory_save"].invoke({"memory_type": "fact", "summary": "replaced", "replace_memory_id": "mem-fact-1"})
 
     by_subpath = {c["subpath"]: c["timeout"] for c in transport.calls}
     assert by_subpath["search"] == 4.0
     assert by_subpath["records"] == 18.0
-    assert by_subpath["records/mem-fact-1"] == 18.0
 
     with pytest.raises(ValueError, match="write_timeout"):
         _make_runtime(transport, write_timeout=0)
@@ -1076,35 +1203,29 @@ def test_validation_error_surfaces_actionable_hint_distinct_from_outage():
     """客户端参数校验失败（本地快速失败或 400/422）不误报服务不可用。"""
     transport = InMemoryMemoryTransport()
     strict_runtime = _make_runtime(transport, best_effort=False)
-    strict_write = next(t for t in strict_runtime.make_tools() if t.name == "memory_write")
-    with pytest.raises(MemoryValidationError, match="experience"):
-        strict_write.invoke({"memory_type": "fact", "summary": "bad", "conditions": "仅限 prod"})
+    strict_save = next(t for t in strict_runtime.make_tools() if t.name == "memory_save")
+    with pytest.raises(MemoryValidationError, match="非法路径"):
+        strict_save.invoke({"summary": "bad", "replace_memory_id": "../secret"})
     assert not transport.calls
 
     runtime = _make_runtime(transport, best_effort=True)
-    write = next(t for t in runtime.make_tools() if t.name == "memory_write")
-    hint = write.invoke({"memory_type": "fact", "summary": "bad", "conditions": "仅限 prod"})
-    assert "input invalid" in hint and "experience" in hint
+    save = next(t for t in runtime.make_tools() if t.name == "memory_save")
+    hint = save.invoke({"summary": "bad", "replace_memory_id": "../secret"})
+    assert "input invalid" in hint and "非法路径" in hint
     assert not transport.calls
 
     # 后端 422 也应透出可自纠错的提示，而 503 仍归类为暂时不可用
     err_422 = RuntimeError("unprocessable")
     err_422.response = SimpleNamespace(status_code=422, json=lambda: {"message": "summary 超长"})
     transport.fail_on["records"] = err_422
-    hint_422 = write.invoke({"memory_type": "fact", "summary": "ok"})
+    hint_422 = save.invoke({"memory_type": "fact", "summary": "ok"})
     assert "input invalid" in hint_422 and "summary 超长" in hint_422
 
     err_503 = RuntimeError("upstream unavailable")
     err_503.response = SimpleNamespace(status_code=503, json=lambda: {"message": "down"})
     transport.fail_on["records"] = err_503
-    outage_msg = write.invoke({"memory_type": "fact", "summary": "ok"})
+    outage_msg = save.invoke({"memory_type": "fact", "summary": "ok"})
     assert "temporarily unavailable" in outage_msg
-
-
-def test_memory_read_args_max_bytes_floor_aligned_with_backend():
-    with pytest.raises(ValidationError):
-        MemoryReadArgs(memory_ids=["m1"], max_bytes=256)
-    assert MemoryReadArgs(memory_ids=["m1"], max_bytes=512).max_bytes == 512
 
 
 def test_complete_cite_short_circuits_on_transport_outage_but_skips_404():

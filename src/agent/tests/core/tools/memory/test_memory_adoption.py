@@ -61,12 +61,12 @@ def test_memory_module_preserves_backward_compatible_reexports():
 
     for symbol in (
         "TOOL_NAMES",
-        "MemoryWriteTool",
+        "READ_ONLY_TOOL_NAMES",
+        "MemorySaveTool",
         "MemorySearchArgs",
         "MemoryReadArgs",
-        "MemoryCatalogBrowseArgs",
-        "MemoryWriteArgs",
-        "MemoryUpdateArgs",
+        "MemoryBrowseArgs",
+        "MemorySaveArgs",
         "MemoryForgetArgs",
         "build_memory_tools",
     ):

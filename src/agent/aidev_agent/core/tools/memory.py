@@ -4,11 +4,14 @@
 设计要点：
 - **唯一外部接缝（Port）**：`MemoryTransport.memory_request(method, subpath, ...)`，生产默认直接使用
   `BaseResourceManager`（满足协议，无需二次包装），单测注入内存适配器即可覆盖完整行为。
-- **精简接口（Interface）**：对外暴露 `make_tools` / `prepare` / `prepared_context` / `complete`
-  四个生命周期入口及 `enable_reference_audit` 开关，贴合 `ReActAgentBuilder`。
-- **内聚组合（Composition）**：内部组合 `FailureCooldown`、`MemoryAdoptionAuditor`（`memory_adoption.py`）
-  与 `build_memory_tools`（`memory_tools.py`），对外保持 100% 向后兼容导出。
+- **Turn-0 L0 冻结**：同一会话首轮拉取 L0 画像与目录快照并冻结在内存，多轮对话保持 `system` 前缀字节不变，
+  既保护 KV prefix cache，又省去后续每轮重复 `POST /v2/memory/context`。
+- **静态固定工具集**：默认暴露固定 5 扁平工具，只读态暴露固定 2 工具；返回紧凑纯文本，无嵌套 Schema。
+- **工具过程采集**：`_ingest_round` 采集本轮非记忆工具调用（`tool_call_id` / `tool_name` / 参数 / 结果）并
+  随 `assistant.tool_calls` 上报 `sessions/rounds`，严格过滤所有记忆工具名。
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -38,21 +41,20 @@ from aidev_agent.core.tools.memory_adoption import (
 from aidev_agent.core.tools.memory_client import (
     MemoryClient,
     MemoryTransport,
+    extract_read_only_record_error,
     extract_validation_error,
     is_permission_denied_error,
 )
 from aidev_agent.core.tools.memory_tools import (
+    READ_ONLY_TOOL_NAMES,
     TOOL_NAMES,
-    BucketTypeLiteral,
-    MemoryCatalogBrowseArgs,
+    MemoryBrowseArgs,
     MemoryForgetArgs,
-    MemoryLayerLiteral,
     MemoryReadArgs,
+    MemorySaveArgs,
+    MemorySaveTool,
     MemorySearchArgs,
     MemoryTypeLiteral,
-    MemoryUpdateArgs,
-    MemoryWriteArgs,
-    MemoryWriteTool,
     _compact_record,
     _compact_search_items,
     build_memory_tools,
@@ -63,12 +65,19 @@ from aidev_agent.utils.message_metadata import assistant_source_text, message_ti
 logger = logging.getLogger(__name__)
 
 _TURN_CACHE_MAX_ENTRIES = 4096
+_TOOL_CALL_ARGS_MAX_CHARS = 2000
+_TOOL_CALL_RESULT_MAX_CHARS = 4000
+_TOOL_CALLS_MAX_PER_ROUND = 16
+# 采集本轮业务工具过程时，必须过滤全部记忆工具名，防止提取循环自引用
+_EXCLUDED_TOOL_NAMES = TOOL_NAMES | frozenset({"memory_write", "memory_update", "memory_catalog_browse"})
+
 MAX_PROFILES_LIMIT = 50
 MAX_MEMORIES_LIMIT = 50
 MAX_QUERY_CHARS_LIMIT = 2000
 
+L0CacheKey = tuple[str, str, str, str]
+
 __all__ = [
-    "BucketTypeLiteral",
     "CooldownKey",
     "CooldownKind",
     "FAILURE_COOLDOWN_SECONDS",
@@ -77,18 +86,17 @@ __all__ = [
     "MAX_PROFILES_LIMIT",
     "MAX_QUERY_CHARS_LIMIT",
     "MemoryAdoptionAuditor",
-    "MemoryCatalogBrowseArgs",
+    "MemoryBrowseArgs",
     "MemoryForgetArgs",
-    "MemoryLayerLiteral",
     "MemoryReadArgs",
     "MemoryRuntime",
+    "MemorySaveArgs",
+    "MemorySaveTool",
     "MemorySearchArgs",
     "MemoryTransport",
     "MemoryTypeLiteral",
-    "MemoryUpdateArgs",
-    "MemoryWriteArgs",
-    "MemoryWriteTool",
     "PERMISSION_COOLDOWN_SECONDS",
+    "READ_ONLY_TOOL_NAMES",
     "TOOL_NAMES",
     "audit_model",
     "build_memory_tools",
@@ -98,8 +106,60 @@ __all__ = [
 ]
 
 
+def _serialize_tool_arguments(raw_args: Any) -> str:
+    """将工具调用入参规范化为截断纯文本，避免巨型参数撑爆会话缓冲。"""
+    if raw_args is None:
+        return ""
+    if isinstance(raw_args, str):
+        text = raw_args
+    else:
+        try:
+            text = json.dumps(raw_args, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001 - 兜底字符串化
+            text = str(raw_args)
+    return text[:_TOOL_CALL_ARGS_MAX_CHARS]
+
+
+def _extract_round_tool_calls(messages: list) -> list[dict[str, str]]:
+    """提取本轮（最后一条 HumanMessage 之后）非记忆工具调用与结果对，供会话摄取提取经验。"""
+    start = max((idx for idx, msg in enumerate(messages) if isinstance(msg, HumanMessage)), default=-1)
+    round_messages = messages[start + 1 :]
+    if not round_messages:
+        return []
+
+    results_by_id: dict[str, str] = {}
+    for msg in round_messages:
+        if isinstance(msg, ToolMessage):
+            call_id = str(getattr(msg, "tool_call_id", "") or "").strip()
+            if call_id:
+                results_by_id[call_id] = extract_message_text(msg.content)[:_TOOL_CALL_RESULT_MAX_CHARS]
+
+    collected: list[dict[str, str]] = []
+    for msg in round_messages:
+        if not isinstance(msg, AIMessage) or not msg.tool_calls:
+            continue
+        for call in msg.tool_calls:
+            if not isinstance(call, dict):
+                continue
+            tool_name = str(call.get("name") or "").strip()
+            if not tool_name or tool_name in _EXCLUDED_TOOL_NAMES:
+                continue
+            call_id = str(call.get("id") or "").strip()
+            collected.append(
+                {
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "arguments_text": _serialize_tool_arguments(call.get("args")),
+                    "result_text": results_by_id.get(call_id, ""),
+                }
+            )
+            if len(collected) >= _TOOL_CALLS_MAX_PER_ROUND:
+                return collected
+    return collected
+
+
 class MemoryRuntime:
-    """记忆运行时（覆盖用户、智能体私有与共享三桶，与 ReActAgentBuilder 深度集成）。"""
+    """记忆运行时（覆盖纯三维个人与只读团队记忆，支持 Turn-0 L0 冻结与业务工具过程采集）。"""
 
     def __init__(
         self,
@@ -108,6 +168,7 @@ class MemoryRuntime:
         transport: MemoryTransport | None = None,
         reference_model: Any = None,
         enable_reference_audit: bool = False,
+        read_only: bool = False,
         cooldown: FailureCooldown | None = None,
         best_effort: bool = True,
         request_timeout: float = 5.0,
@@ -136,6 +197,7 @@ class MemoryRuntime:
         self.transport: MemoryTransport = transport if transport is not None else resource_manager()
         self.reference_model = reference_model
         self.enable_reference_audit = bool(enable_reference_audit)
+        self.read_only = bool(read_only)
         self.cooldown: FailureCooldown = cooldown if cooldown is not None else FailureCooldown()
         self.best_effort = best_effort
         self.max_profiles = min(MAX_PROFILES_LIMIT, max(1, int(max_profiles)))
@@ -153,6 +215,9 @@ class MemoryRuntime:
         # 记录每个会话最近一次 prepare() 观察到的轮次标识，用于防御跨轮重置 tool_call.id="call_0"
         self._turn_lock = threading.Lock()
         self._turn_tokens: dict[str, tuple[int, str]] = {}
+        # Turn-0 L0 冻结快照缓存：按 (tenant_id, username, agent_code, session_id) 隔离并限制上限
+        self._l0_lock = threading.Lock()
+        self._l0_snapshots: dict[L0CacheKey, dict[str, Any]] = {}
 
     def _client(self, username: str, agent_code: str) -> MemoryClient:
         return MemoryClient(
@@ -165,6 +230,31 @@ class MemoryRuntime:
 
     def _cooldown_key(self, ctx: dict[str, Any], username: str) -> CooldownKey:
         return (id(self.transport), str(ctx.get("tenant_id") or ""), str(ctx["agent_code"]), username)
+
+    @staticmethod
+    def _l0_cache_key(ctx: dict[str, Any], username: str) -> L0CacheKey:
+        return (str(ctx.get("tenant_id") or ""), username, str(ctx["agent_code"]), str(ctx["session_id"]))
+
+    def _get_frozen_l0(self, key: L0CacheKey) -> dict[str, Any] | None:
+        with self._l0_lock:
+            cached = self._l0_snapshots.get(key)
+            if cached is None:
+                return None
+            return {
+                "profiles": list(cached["profiles"]),
+                "catalog_text": str(cached["catalog_text"]),
+            }
+
+    def _freeze_l0(self, key: L0CacheKey, *, profiles: list[dict[str, Any]], catalog_text: str) -> None:
+        with self._l0_lock:
+            if key in self._l0_snapshots:
+                return
+            while len(self._l0_snapshots) >= _TURN_CACHE_MAX_ENTRIES:
+                del self._l0_snapshots[next(iter(self._l0_snapshots))]
+            self._l0_snapshots[key] = {
+                "profiles": list(profiles),
+                "catalog_text": str(catalog_text),
+            }
 
     def _record_turn_token(self, session_id: str, state: dict[str, Any], msg_id: str) -> None:
         human_count = sum(1 for item in state.get("messages", []) if isinstance(item, HumanMessage))
@@ -181,7 +271,7 @@ class MemoryRuntime:
             return None
         configurable = (config or {}).get("configurable") or {}
         run_id = str(
-            configurable.get("memory_write_run_id") or (config or {}).get("run_id") or configurable.get("run_id") or ""
+            configurable.get("memory_save_run_id") or (config or {}).get("run_id") or configurable.get("run_id") or ""
         )
         ctx_user = next(
             (
@@ -244,7 +334,7 @@ class MemoryRuntime:
     def _run_tool(
         self,
         name: str,
-        action: Callable[[MemoryClient, dict[str, Any]], tuple[Any, dict[str, Any]]],
+        action: Callable[[MemoryClient, dict[str, Any]], tuple[str, dict[str, Any]]],
         config: RunnableConfig | None,
     ) -> tuple[str, dict[str, Any]]:
         cooldown_key: CooldownKey | None = None
@@ -254,10 +344,15 @@ class MemoryRuntime:
             if self.best_effort and self.cooldown.is_suppressed(cooldown_key, include_outage=False):
                 return f"Personal memory ({name}) is not permitted for this user.", {}
             result, artifact = action(self._client(username, ctx["agent_code"]), ctx)
-            return json.dumps(result, ensure_ascii=False), artifact
+            content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            return content, artifact
         except Exception as exc:  # noqa: BLE001 - best-effort 模式下返回降级文案不中断对话
             if not self.best_effort:
                 raise
+            read_only_msg = extract_read_only_record_error(exc)
+            if read_only_msg:
+                logger.warning("Personal-memory tool %s target record read-only: %s", name, type(exc).__name__)
+                return f"无法变更该记忆（仅可读）：{read_only_msg}", {}
             if is_permission_denied_error(exc):
                 if cooldown_key is not None:
                     self.cooldown.record(cooldown_key, self.permission_cooldown_seconds, kind="permission")
@@ -271,19 +366,32 @@ class MemoryRuntime:
             return f"Personal memory ({name}) is temporarily unavailable.", {}
 
     def make_tools(self, config: RunnableConfig | None = None) -> list[StructuredTool]:
-        """构造 6 个渐进披露与读写工具（`content_and_artifact` 格式，宿主锁定身份）。"""
+        """构造静态固定记忆工具（默认 5 工具；只读态 2 工具），宿主锁定身份。"""
         del config
         return build_memory_tools(
             run_tool=self._run_tool,
             build_idempotency_key=self._write_idempotency_key,
             count_read_as_access=not self.enable_reference_audit,
+            read_only=self.read_only,
         )
 
     def _load_prefetch_data(
-        self, client: MemoryClient, query: str
+        self,
+        client: MemoryClient,
+        query: str,
+        *,
+        skip_context: bool = False,
     ) -> tuple[dict[str, Any] | None, Exception | None, list[dict[str, Any]], Exception | None]:
-        """并行执行 L0 上下文加载与 L1 预检索，缩短首字延迟并隔离局部故障。"""
+        """按需执行 L0 上下文加载与 L1 预检索；命中 Turn-0 L0 冻结快照时仅执行 L1 检索。"""
         run_search = self.enable_prefetch_search and bool(query.strip())
+        if skip_context:
+            if not run_search:
+                return None, None, [], None
+            try:
+                return None, None, client.search(query[: self.max_query_chars], self.max_memories), None
+            except Exception as exc:  # noqa: BLE001
+                return None, None, [], exc
+
         if not run_search:
             try:
                 return client.context(self.max_profiles), None, [], None
@@ -312,7 +420,7 @@ class MemoryRuntime:
         return ctx_bundle, ctx_error, search_items, search_error
 
     def prepare(self, state: dict, config: RunnableConfig | None = None) -> dict:
-        """并行加载 L0 静态上下文与 L1 预检索；故障短窗冷却且 L1 局部失败不污染健康 L0。"""
+        """首轮并行加载并冻结 L0 上下文，后续轮次复用冻结 L0 且仅执行 L1 预检索。"""
         empty: dict[str, Any] = {"scope": [], "profiles": [], "catalog_text": "", "hits": []}
         cooldown_key: CooldownKey | None = None
         try:
@@ -325,29 +433,43 @@ class MemoryRuntime:
             if self.best_effort and self.cooldown.is_suppressed(cooldown_key, include_outage=True):
                 return {"memory": empty}
 
+            l0_key = self._l0_cache_key(ctx, username)
+            frozen_l0 = self._get_frozen_l0(l0_key)
             client = self._client(username, ctx["agent_code"])
-            context_bundle, ctx_error, search_items, search_error = self._load_prefetch_data(client, query)
+            context_bundle, ctx_error, search_items, search_error = self._load_prefetch_data(
+                client,
+                query,
+                skip_context=frozen_l0 is not None,
+            )
 
-            if ctx_error is not None:
-                if not self.best_effort:
-                    raise ctx_error
-                if is_permission_denied_error(ctx_error) or (
-                    search_error is not None and is_permission_denied_error(search_error)
-                ):
-                    self.cooldown.record(cooldown_key, self.permission_cooldown_seconds, kind="permission")
-                elif extract_validation_error(ctx_error) is None:
-                    self.cooldown.record(cooldown_key, self.failure_cooldown_seconds, kind="outage")
-                logger.warning("Memory prepare unavailable: %s", type(ctx_error).__name__)
-                return {"memory": empty}
+            if frozen_l0 is None:
+                if ctx_error is not None:
+                    if not self.best_effort:
+                        raise ctx_error
+                    if is_permission_denied_error(ctx_error) or (
+                        search_error is not None and is_permission_denied_error(search_error)
+                    ):
+                        self.cooldown.record(cooldown_key, self.permission_cooldown_seconds, kind="permission")
+                    elif extract_validation_error(ctx_error) is None:
+                        self.cooldown.record(cooldown_key, self.failure_cooldown_seconds, kind="outage")
+                    logger.warning("Memory prepare unavailable: %s", type(ctx_error).__name__)
+                    return {"memory": empty}
 
-            prepared: dict[str, Any] = {
-                "scope": scope,
-                "profiles": [
+                profiles = [
                     _compact_record(item)
                     for item in ((context_bundle or {}).get("profiles") or [])
                     if isinstance(item, dict) and item.get("memory_id")
-                ],
-                "catalog_text": str((context_bundle or {}).get("catalog_text") or "").strip(),
+                ]
+                catalog_text = str((context_bundle or {}).get("catalog_text") or "").strip()
+                self._freeze_l0(l0_key, profiles=profiles, catalog_text=catalog_text)
+            else:
+                profiles = frozen_l0["profiles"]
+                catalog_text = frozen_l0["catalog_text"]
+
+            prepared: dict[str, Any] = {
+                "scope": scope,
+                "profiles": profiles,
+                "catalog_text": catalog_text,
                 "hits": [],
             }
             if search_error is not None:
@@ -532,7 +654,15 @@ class MemoryRuntime:
                 json.dumps([session_id, answer_index, user_msg_id, answer_text], ensure_ascii=False).encode("utf-8")
             ).hexdigest()
         )
+        round_tool_calls = _extract_round_tool_calls(messages)
         if user_text is not None and user_msg_id is not None:
-            client.ingest_round(session_id, user_msg_id, user_text, assistant_msg_id, answer_text)
+            client.ingest_round(
+                session_id,
+                user_msg_id,
+                user_text,
+                assistant_msg_id,
+                answer_text,
+                tool_calls=round_tool_calls or None,
+            )
         else:
             client.ingest(session_id, assistant_msg_id, "assistant", answer_text)
