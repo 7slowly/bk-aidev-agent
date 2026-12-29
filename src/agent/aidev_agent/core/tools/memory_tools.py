@@ -168,7 +168,7 @@ class MemorySaveArgs(BaseModel):
     )
     memory_type: MemoryTypeLiteral = Field(
         default="fact",
-        description="记忆类型：fact（默认）/ user_profile / experience",
+        description="记忆类型：fact（默认）/ user_profile / experience（传 replace_memory_id 时自动沿用原记录类型）",
     )
 
 
@@ -375,10 +375,10 @@ def format_save_result(response: dict[str, Any]) -> str:
     summary = str(record.get("summary") or "").strip()
     reason = str(response.get("reason") or "").strip()
 
-    if action == "NOOP":
+    if action in {"NOOP", "SKIP"}:
         suffix = f"：{reason}" if reason else ""
         id_part = f" [{memory_id}]" if memory_id else ""
-        return f"记忆未变更{id_part}（NOOP）{suffix}。"
+        return f"记忆未变更{id_part}（{action}）{suffix}。"
     verb = "已更新替换记忆" if action == "UPDATE" else "已保存记忆"
     id_part = f" [{memory_id}]" if memory_id else ""
     summary_part = f"：{summary}" if summary else ""

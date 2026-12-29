@@ -14,14 +14,34 @@ from aidev_agent.core.tools.memory import (
     MAX_MEMORIES_LIMIT,
     MAX_PROFILES_LIMIT,
     MAX_QUERY_CHARS_LIMIT,
+    FailureCooldown,
+    L0SnapshotCache,
     MemoryRuntime,
     extract_message_text,
     message_timestamp,
 )
+from aidev_agent.packages.resource_manager.base import BaseResourceManager
 from aidev_agent.utils.message_metadata import is_complete_finish_reason
 from aidev_agent.utils.message_text import strip_think_blocks
 
 logger = logging.getLogger(__name__)
+
+# 进程级共享的 Turn-0 L0 冻结缓存与故障/权限冷却表，避免每轮无状态 HTTP 请求重建实例导致缓存与熔断失效
+_PROCESS_L0_CACHE = L0SnapshotCache()
+_PROCESS_COOLDOWN = FailureCooldown()
+
+
+def reset_memory_runtime_caches() -> None:
+    """清空进程级共享的 L0 冻结快照与故障冷却状态（供测试隔离或运维重置）。"""
+    _PROCESS_L0_CACHE.clear()
+    _PROCESS_COOLDOWN.clear()
+
+
+def _resolve_cache_scope(manager: Any) -> int | str:
+    """真实 ResourceManager 子类按类型名跨请求共享状态；测试替身按实例 ID 隔离，防跨用例污染。"""
+    if isinstance(manager, BaseResourceManager):
+        return f"{type(manager).__module__}.{type(manager).__qualname__}"
+    return id(manager)
 
 
 def history_timestamp(data: dict) -> str | None:
@@ -144,6 +164,8 @@ def automatic_memory(
     *,
     agent_code: str = "",
     memory_settings: dict | None = None,
+    l0_cache: L0SnapshotCache | None = None,
+    cooldown: FailureCooldown | None = None,
 ) -> MemoryRuntime | None:
     """为标准 SDK 对话入口自动构建记忆运行时；未开启、无权限或传输接缝缺失时直接返回 None（零工具暴露）。"""
     if not (memory_settings or {}).get("enabled", False):
@@ -194,6 +216,9 @@ def automatic_memory(
             transport=manager,
             enable_reference_audit=enable_reference_audit,
             read_only=read_only,
+            cooldown=cooldown if cooldown is not None else _PROCESS_COOLDOWN,
+            l0_cache=l0_cache if l0_cache is not None else _PROCESS_L0_CACHE,
+            cache_scope=_resolve_cache_scope(manager),
             best_effort=True,
             request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
             write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),

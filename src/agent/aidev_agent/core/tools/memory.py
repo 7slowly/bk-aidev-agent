@@ -27,10 +27,13 @@ from langchain_core.tools import StructuredTool
 
 from aidev_agent.core.tools.memory_adoption import (
     FAILURE_COOLDOWN_SECONDS,
+    L0_CACHE_TTL_SECONDS,
     PERMISSION_COOLDOWN_SECONDS,
     CooldownKey,
     CooldownKind,
     FailureCooldown,
+    L0CacheKey,
+    L0SnapshotCache,
     MemoryAdoptionAuditor,
     _validate_non_negative_finite,
     _validate_positive_finite,
@@ -75,13 +78,14 @@ MAX_PROFILES_LIMIT = 50
 MAX_MEMORIES_LIMIT = 50
 MAX_QUERY_CHARS_LIMIT = 2000
 
-L0CacheKey = tuple[str, str, str, str]
-
 __all__ = [
     "CooldownKey",
     "CooldownKind",
     "FAILURE_COOLDOWN_SECONDS",
     "FailureCooldown",
+    "L0_CACHE_TTL_SECONDS",
+    "L0CacheKey",
+    "L0SnapshotCache",
     "MAX_MEMORIES_LIMIT",
     "MAX_PROFILES_LIMIT",
     "MAX_QUERY_CHARS_LIMIT",
@@ -170,6 +174,8 @@ class MemoryRuntime:
         enable_reference_audit: bool = False,
         read_only: bool = False,
         cooldown: FailureCooldown | None = None,
+        l0_cache: L0SnapshotCache | None = None,
+        cache_scope: int | str | None = None,
         best_effort: bool = True,
         request_timeout: float = 5.0,
         write_timeout: float | None = 15.0,
@@ -199,6 +205,8 @@ class MemoryRuntime:
         self.enable_reference_audit = bool(enable_reference_audit)
         self.read_only = bool(read_only)
         self.cooldown: FailureCooldown = cooldown if cooldown is not None else FailureCooldown()
+        self.l0_cache: L0SnapshotCache = l0_cache if l0_cache is not None else L0SnapshotCache()
+        self._cache_scope: int | str = cache_scope if cache_scope is not None else id(self.transport)
         self.best_effort = best_effort
         self.max_profiles = min(MAX_PROFILES_LIMIT, max(1, int(max_profiles)))
         self.max_memories = min(MAX_MEMORIES_LIMIT, max(1, int(max_memories)))
@@ -215,9 +223,6 @@ class MemoryRuntime:
         # 记录每个会话最近一次 prepare() 观察到的轮次标识，用于防御跨轮重置 tool_call.id="call_0"
         self._turn_lock = threading.Lock()
         self._turn_tokens: dict[str, tuple[int, str]] = {}
-        # Turn-0 L0 冻结快照缓存：按 (tenant_id, username, agent_code, session_id) 隔离并限制上限
-        self._l0_lock = threading.Lock()
-        self._l0_snapshots: dict[L0CacheKey, dict[str, Any]] = {}
 
     def _client(self, username: str, agent_code: str) -> MemoryClient:
         return MemoryClient(
@@ -229,32 +234,22 @@ class MemoryRuntime:
         )
 
     def _cooldown_key(self, ctx: dict[str, Any], username: str) -> CooldownKey:
-        return (id(self.transport), str(ctx.get("tenant_id") or ""), str(ctx["agent_code"]), username)
+        return (self._cache_scope, str(ctx.get("tenant_id") or ""), str(ctx["agent_code"]), username)
 
-    @staticmethod
-    def _l0_cache_key(ctx: dict[str, Any], username: str) -> L0CacheKey:
-        return (str(ctx.get("tenant_id") or ""), username, str(ctx["agent_code"]), str(ctx["session_id"]))
+    def _l0_cache_key(self, ctx: dict[str, Any], username: str) -> L0CacheKey:
+        return (
+            self._cache_scope,
+            str(ctx.get("tenant_id") or ""),
+            username,
+            str(ctx["agent_code"]),
+            str(ctx["session_id"]),
+        )
 
     def _get_frozen_l0(self, key: L0CacheKey) -> dict[str, Any] | None:
-        with self._l0_lock:
-            cached = self._l0_snapshots.get(key)
-            if cached is None:
-                return None
-            return {
-                "profiles": list(cached["profiles"]),
-                "catalog_text": str(cached["catalog_text"]),
-            }
+        return self.l0_cache.get(key)
 
     def _freeze_l0(self, key: L0CacheKey, *, profiles: list[dict[str, Any]], catalog_text: str) -> None:
-        with self._l0_lock:
-            if key in self._l0_snapshots:
-                return
-            while len(self._l0_snapshots) >= _TURN_CACHE_MAX_ENTRIES:
-                del self._l0_snapshots[next(iter(self._l0_snapshots))]
-            self._l0_snapshots[key] = {
-                "profiles": list(profiles),
-                "catalog_text": str(catalog_text),
-            }
+        self.l0_cache.freeze(key, profiles=profiles, catalog_text=catalog_text)
 
     def _record_turn_token(self, session_id: str, state: dict[str, Any], msg_id: str) -> None:
         human_count = sum(1 for item in state.get("messages", []) if isinstance(item, HumanMessage))
@@ -500,7 +495,7 @@ class MemoryRuntime:
             return {"memory": empty}
 
     def prepared_context(self, state: dict, config: RunnableConfig | None = None) -> dict[str, Any] | None:
-        """返回经本轮作用域校验通过的 L0+L1 预备上下文。"""
+        """返回经本轮作用域校验通过的 L0+L1 预备上下文（含冷启动空记忆态以稳定注入工具指引）。"""
         try:
             scope, _ = self.input_scope(state, config)
             prepared = state.get("memory") or {}
@@ -509,8 +504,6 @@ class MemoryRuntime:
             profiles = prepared.get("profiles") or []
             catalog_text = str(prepared.get("catalog_text") or "").strip()
             hits = prepared.get("hits") or []
-            if not profiles and not catalog_text and not hits:
-                return None
             return {"profiles": profiles, "catalog_text": catalog_text, "hits": hits}
         except Exception:  # noqa: BLE001
             if not self.best_effort:

@@ -58,7 +58,10 @@ if TYPE_CHECKING:
 _logger = getLogger(__name__)
 
 _MEMORY_ALLOWED_HEADERS = frozenset({"x-request-id", "traceparent", "tracestate", "accept-language"})
-_MEMORY_FORBIDDEN_SUBPATH_ROOTS = frozenset({"admin", "internal", "api-keys", "buckets", "scopes", "outbox", "team"})
+_MEMORY_FORBIDDEN_SUBPATH_ROOTS = frozenset(
+    {"admin", "internal", "api-keys", "buckets", "scopes", "outbox", "team", "dream"}
+)
+_MEMORY_FORBIDDEN_SUBPATH_PREFIXES = frozenset({"catalog/rebuild"})
 
 
 def construct_tools_safely(
@@ -365,7 +368,10 @@ class BaseResourceManager(abc.ABC):
             segments = [seg for seg in candidate.split("/") if seg]
             if not segments or any(seg in {".", ".."} for seg in segments):
                 raise ValueError("Invalid memory subpath")
-            if segments[0].lower() in _MEMORY_FORBIDDEN_SUBPATH_ROOTS:
+            if (
+                segments[0].lower() in _MEMORY_FORBIDDEN_SUBPATH_ROOTS
+                or "/".join(seg.lower() for seg in segments[:2]) in _MEMORY_FORBIDDEN_SUBPATH_PREFIXES
+            ):
                 raise ValueError("Forbidden memory subpath")
         return clean
 

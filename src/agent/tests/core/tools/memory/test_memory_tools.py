@@ -16,6 +16,7 @@ from aidev_agent.core.tools.memory_tools import (
     _compact_record,
     _compact_search_items,
     build_memory_tools,
+    format_save_result,
 )
 
 
@@ -237,3 +238,17 @@ def test_compact_helpers_enforce_budget_and_dedupe():
     assert hits[0]["summary"] == "123456"
     assert hits[1]["summary"] == "ab"
     assert hits[1]["score"] == 0.0
+
+
+def test_format_save_result_distinguishes_skip_and_noop_from_saved():
+    """服务端消解去重或私密块丢弃返回 action=SKIP 时，严禁误报“已保存记忆”。"""
+    skip_text = format_save_result({"action": "SKIP", "record": None, "reason": "语义完全重复，已由消解跳过"})
+    assert "记忆未变更" in skip_text
+    assert "SKIP" in skip_text
+    assert "语义完全重复" in skip_text
+    assert "已保存" not in skip_text
+
+    noop_text = format_save_result({"action": "NOOP", "record": {"memory_id": "m-1"}, "reason": "idempotent"})
+    assert "记忆未变更" in noop_text
+    assert "[m-1]" in noop_text
+    assert "已保存" not in noop_text

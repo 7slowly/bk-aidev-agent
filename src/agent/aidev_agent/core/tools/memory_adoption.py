@@ -36,17 +36,23 @@ logger = logging.getLogger(__name__)
 
 FAILURE_COOLDOWN_SECONDS = 30.0
 PERMISSION_COOLDOWN_SECONDS = 60.0
+L0_CACHE_TTL_SECONDS = 3600.0
 _COOLDOWN_MAX_ENTRIES = 4096
+_L0_CACHE_MAX_ENTRIES = 4096
 _AUDIT_SNIPPET_MAX_CHARS = 600
 
-CooldownKey = tuple[int, str, str, str]
+CooldownKey = tuple[int | str, str, str, str]
 CooldownKind = Literal["outage", "permission"]
+L0CacheKey = tuple[int | str, str, str, str, str]
 
 __all__ = [
     "CooldownKey",
     "CooldownKind",
     "FAILURE_COOLDOWN_SECONDS",
     "FailureCooldown",
+    "L0_CACHE_TTL_SECONDS",
+    "L0CacheKey",
+    "L0SnapshotCache",
     "MemoryAdoptionAuditor",
     "PERMISSION_COOLDOWN_SECONDS",
     "audit_model",
@@ -137,6 +143,59 @@ class FailureCooldown:
     def clear_key(self, key: CooldownKey) -> None:
         with self._lock:
             self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+class L0SnapshotCache:
+    """有界线程安全 Turn-0 L0 快照冻结缓存：支持跨无状态 HTTP 轮次复用并按 TTL 自动淘汰。"""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _L0_CACHE_MAX_ENTRIES,
+        ttl_seconds: float = L0_CACHE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl_seconds = _validate_positive_finite("ttl_seconds", ttl_seconds)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[L0CacheKey, tuple[float, dict[str, Any]]] = {}
+
+    def get(self, key: L0CacheKey) -> dict[str, Any] | None:
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            until, snapshot = entry
+            if until <= now:
+                del self._entries[key]
+                return None
+            return {
+                "profiles": list(snapshot["profiles"]),
+                "catalog_text": str(snapshot["catalog_text"]),
+            }
+
+    def freeze(self, key: L0CacheKey, *, profiles: list[dict[str, Any]], catalog_text: str) -> None:
+        now = self._clock()
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None and existing[0] > now:
+                return
+            self._entries.pop(key, None)
+            if len(self._entries) >= self._max_entries:
+                for stale in [item for item, (until, _) in self._entries.items() if until <= now]:
+                    del self._entries[stale]
+            while len(self._entries) >= self._max_entries:
+                del self._entries[next(iter(self._entries))]
+            self._entries[key] = (
+                now + self._ttl_seconds,
+                {"profiles": list(profiles), "catalog_text": str(catalog_text)},
+            )
 
     def clear(self) -> None:
         with self._lock:

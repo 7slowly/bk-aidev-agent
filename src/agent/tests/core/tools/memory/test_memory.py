@@ -1250,3 +1250,47 @@ def test_complete_cite_short_circuits_on_transport_outage_but_skips_404():
     runtime2 = _make_runtime(transport2, best_effort=True, enable_reference_audit=True)
     runtime2.complete({"messages": messages}, {})
     assert transport2.cited == ["m-2", "m-3"]
+
+
+def test_cold_start_zero_memory_still_injects_stable_tool_guidance_and_blocks_privileged_subpaths():
+    """冷启动 0 记忆用户仍应获得工具使用指引与团队只读约定；预取失败时则完全不注入。"""
+    transport = InMemoryMemoryTransport()
+    transport.profiles = []
+    transport.catalog_text = ""
+    transport.records = {}
+    runtime = _make_runtime(transport)
+
+    state = {"messages": [HumanMessage(id="u-cold", content="你好")]}
+    state.update(runtime.prepare(state, {}))
+    ctx = ProcessorContext(
+        state=state,
+        config={},
+        prompt_slots=PromptSlots(system="Base system", human="{query}", template_format="f-string"),
+        variables={},
+    )
+    MemoryPromptMiddleware(runtime)(ctx, lambda: None)
+    assert "memory_save" in ctx.prompt_slots.system
+    assert "团队记忆" in ctx.prompt_slots.system
+    assert ctx.variables["memory_l0_context"] == "暂无已沉淀的长期记忆。"
+    assert "memory_l1_context" not in ctx.variables
+
+    # 预取失败（scope 未绑定）时不注入任何记忆块
+    broken = InMemoryMemoryTransport()
+    broken.fail_on["context"] = RuntimeError("down")
+    broken_runtime = _make_runtime(broken)
+    failed_state = {"messages": [HumanMessage(id="u-fail", content="你好")]}
+    failed_state.update(broken_runtime.prepare(failed_state, {}))
+    failed_ctx = ProcessorContext(
+        state=failed_state,
+        config={},
+        prompt_slots=PromptSlots(system="Base system", human="{query}", template_format="f-string"),
+        variables={},
+    )
+    MemoryPromptMiddleware(broken_runtime)(failed_ctx, lambda: None)
+    assert failed_ctx.prompt_slots.system == "Base system"
+
+    # 运行时路径校验拦截 dream/* 与 catalog/rebuild，但放行 catalog/browse
+    assert BaseResourceManager._validate_memory_subpath("catalog/browse") == "catalog/browse"
+    for forbidden in ("dream/run", "catalog/rebuild", "scopes/drain", "team/records"):
+        with pytest.raises(ValueError, match="Forbidden memory subpath"):
+            BaseResourceManager._validate_memory_subpath(forbidden)

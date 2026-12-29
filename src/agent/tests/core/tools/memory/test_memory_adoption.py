@@ -14,6 +14,7 @@ from aidev_agent.core.tools import memory as memory_module
 from aidev_agent.core.tools import memory_adoption, memory_tools
 from aidev_agent.core.tools.memory_adoption import (
     FailureCooldown,
+    L0SnapshotCache,
     MemoryAdoptionAuditor,
     extract_message_text,
 )
@@ -52,6 +53,7 @@ def test_memory_module_preserves_backward_compatible_reexports():
     """拆分后的三个子模块公开符号仍统一从 aidev_agent.core.tools.memory 导出。"""
     for symbol in (
         "FailureCooldown",
+        "L0SnapshotCache",
         "MemoryAdoptionAuditor",
         "audit_model",
         "extract_message_text",
@@ -157,3 +159,29 @@ def test_extract_message_text_handles_plain_and_multimodal_blocks():
     assert extract_message_text("  verbatim \n") == "  verbatim \n"
     assert extract_message_text(["line1", {"type": "image_url"}, {"type": "text", "text": "line2"}]) == "line1\nline2"
     assert extract_message_text(None) == ""
+
+
+def test_l0_snapshot_cache_freezes_expires_and_bounds_capacity():
+    now = [10.0]
+    cache = L0SnapshotCache(max_entries=2, ttl_seconds=60.0, clock=lambda: now[0])
+    k1 = ("rm", "t1", "alice", "ag", "s1")
+    k2 = ("rm", "t1", "alice", "ag", "s2")
+    k3 = ("rm", "t1", "alice", "ag", "s3")
+
+    cache.freeze(k1, profiles=[{"memory_id": "p1"}], catalog_text="cat-1")
+    # 有效期内重复 freeze 保持 Turn-0 快照不可变
+    cache.freeze(k1, profiles=[{"memory_id": "p2"}], catalog_text="cat-2")
+    assert cache.get(k1) == {"profiles": [{"memory_id": "p1"}], "catalog_text": "cat-1"}
+
+    # 超出容量上限淘汰最旧条目
+    cache.freeze(k2, profiles=[], catalog_text="cat-2")
+    cache.freeze(k3, profiles=[], catalog_text="cat-3")
+    assert cache.get(k1) is None
+    assert cache.get(k2) is not None
+    assert cache.get(k3) is not None
+
+    # TTL 过期后自动失效，允许新会话重新拉取
+    now[0] = 71.0
+    assert cache.get(k2) is None
+    cache.freeze(k2, profiles=[{"memory_id": "p-new"}], catalog_text="cat-new")
+    assert cache.get(k2) == {"profiles": [{"memory_id": "p-new"}], "catalog_text": "cat-new"}

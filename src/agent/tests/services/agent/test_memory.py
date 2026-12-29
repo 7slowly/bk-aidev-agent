@@ -9,9 +9,15 @@ from langchain_core.messages import HumanMessage
 
 from aidev_agent.config import settings
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
+from aidev_agent.packages.resource_manager.base import BaseResourceManager
 from aidev_agent.pydantic_models import ExecuteKwargs
 from aidev_agent.services.agent.chat import ChatCompletionAgent
-from aidev_agent.services.agent.memory import automatic_memory, completed_history, session_date
+from aidev_agent.services.agent.memory import (
+    automatic_memory,
+    completed_history,
+    reset_memory_runtime_caches,
+    session_date,
+)
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
@@ -253,3 +259,103 @@ def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkey
         )
         is None
     )
+
+
+def test_stateless_http_turns_share_frozen_l0_and_cooldown_across_resource_manager_instances():
+    """模拟生产多轮无状态 HTTP 对话：每轮新建 BaseResourceManager 子类实例，仍跨轮复用 Turn-0 L0 与故障冷却。"""
+    context_calls: list[str] = []
+    search_calls: list[str] = []
+    profiles_state = [
+        {"memory_id": "p-1", "memory_type": "user_profile", "summary": "初始画像", "source_label": "空间画像"}
+    ]
+    fail_mode = {"context": False}
+
+    class _StatelessHttpManager(BaseResourceManager):
+        def __init__(self) -> None:
+            self.tenant_id = "tenant-prod"
+
+        def memory_enabled_for_user(self, username: str) -> bool:
+            return bool(username)
+
+        def memory_request(self, method: str, subpath: str, *, username: str, agent_code: str = "", payload=None, **kw):
+            del method, username, agent_code, payload, kw
+            if subpath == "context":
+                context_calls.append("context")
+                if fail_mode["context"]:
+                    raise RuntimeError("503 down")
+                return {"profiles": list(profiles_state), "catalog_text": "- 目录 A"}
+            if subpath == "search":
+                search_calls.append("search")
+                return {"items": []}
+            return {}
+
+    reset_memory_runtime_caches()
+    try:
+        # Turn 0（HTTP 请求 1）：首次拉取并冻结 L0
+        rt0 = automatic_memory(
+            _StatelessHttpManager(),
+            "alice",
+            "http-sess-1",
+            [],
+            [HumanMessage(id="u-1", content="第一轮")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt0 is not None
+        res0 = rt0.prepare({"messages": [HumanMessage(id="u-1", content="第一轮")]}, {})
+        assert res0["memory"]["profiles"][0]["summary"] == "初始画像"
+        assert len(context_calls) == 1
+        assert len(search_calls) == 1
+
+        # 服务端画像中途变更；Turn 1（HTTP 请求 2，全新 Manager + MemoryRuntime）必须命中冻结快照且不再调用 context
+        profiles_state[0] = {
+            "memory_id": "p-2",
+            "memory_type": "user_profile",
+            "summary": "中途变更画像",
+            "source_label": "空间画像",
+        }
+        rt1 = automatic_memory(
+            _StatelessHttpManager(),
+            "alice",
+            "http-sess-1",
+            [],
+            [HumanMessage(id="u-2", content="第二轮")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt1 is not None
+        res1 = rt1.prepare({"messages": [HumanMessage(id="u-2", content="第二轮")]}, {})
+        assert res1["memory"]["profiles"][0]["summary"] == "初始画像"
+        assert len(context_calls) == 1
+        assert len(search_calls) == 2
+
+        # 故障冷却同样跨无状态 HTTP 请求生效（新用户/会话首次 503 后，第二次新请求不再重打 context）
+        fail_mode["context"] = True
+        rt_err1 = automatic_memory(
+            _StatelessHttpManager(),
+            "bob",
+            "http-sess-err",
+            [],
+            [HumanMessage(id="u-e1", content="问")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt_err1 is not None
+        rt_err1.prepare({"messages": [HumanMessage(id="u-e1", content="问")]}, {})
+        calls_after_err = len(context_calls)
+        assert calls_after_err == 2
+
+        rt_err2 = automatic_memory(
+            _StatelessHttpManager(),
+            "bob",
+            "http-sess-err",
+            [],
+            [HumanMessage(id="u-e2", content="再问")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt_err2 is not None
+        rt_err2.prepare({"messages": [HumanMessage(id="u-e2", content="再问")]}, {})
+        assert len(context_calls) == calls_after_err
+    finally:
+        reset_memory_runtime_caches()
