@@ -413,7 +413,7 @@ class BaseResourceManager(abc.ABC):
 
         clean_subpath = self._validate_memory_subpath(subpath)
         clean_headers = self._memory_headers(headers)
-        clean_headers["X-Memory-End-User-Id"] = username.strip()
+        clean_headers["X-Memory-User"] = username.strip()
         effective_agent = (agent_code or "").strip() or (self.get_agent_code() or "").strip()
         if effective_agent:
             clean_headers["X-Bkaidev-Agent"] = effective_agent

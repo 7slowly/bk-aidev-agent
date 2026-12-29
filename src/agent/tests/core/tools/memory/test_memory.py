@@ -898,6 +898,7 @@ def test_base_resource_manager_memory_request_hardening():
             "X-Memory-Admin-Agent-Mode": "true",
             "X-Bkapi-JWT": "forged-jwt",
             "x-memory-end-user-id": "mallory",
+            "x-memory-user": "mallory",
             "X-Bkaidev-Agent": "other-agent",
             "X-Bk-Tenant-Id": "evil-tenant",
         },
@@ -913,7 +914,7 @@ def test_base_resource_manager_memory_request_hardening():
         "X-Request-Id": "req-123",
         "traceparent": "00-abc-def-01",
         "Accept-Language": "zh-CN",
-        "X-Memory-End-User-Id": "alice",
+        "X-Memory-User": "alice",
         "X-Bkaidev-Agent": "ag-1",
     }
     assert post_kwargs["timeout"] == 3.0
