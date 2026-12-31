@@ -15,6 +15,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from aidev_agent.api.bk_aidev import BKAidevApi
 from aidev_agent.core.graphs.react.graph import ReActAgentBuilder
 from aidev_agent.core.graphs.react.memory_middleware import MemoryPromptMiddleware
 from aidev_agent.core.nodes.model.context_assembly import ContextAssembly
@@ -41,7 +42,7 @@ class MemoryDisabled(Exception):
 
 
 class InMemoryMemoryTransport:
-    """满足 MemoryTransport 协议且贴合真实 `src/memory` 纯三维 REST v2 契约的内存测试适配器。"""
+    """满足 MemoryTransport 协议且贴合真实 `src/memory` 纯三维 REST v1 契约的内存测试适配器。"""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -874,10 +875,18 @@ def test_config_discards_legacy_grant():
     assert manager.retrieve_agent_config("helper") == {"name": "helper"}
 
 
+@pytest.mark.parametrize("method", ["GET", "POST", "PATCH", "DELETE"])
+def test_memory_gateway_operations_use_v1(method):
+    client = BKAidevApi.get_client(app_code="helper", app_secret="fixture")
+    operation = getattr(client.api, f"memory_v1_{method.lower()}")
+    assert operation.method == method
+    assert operation.path == "/openapi/aidev/memory/v1/{subpath}"
+
+
 def test_base_resource_manager_memory_request_hardening():
     api = MagicMock()
-    api.memory_v2_post.return_value = {"result": True, "data": {"items": [{"memory_id": "m1"}]}}
-    api.memory_v2_get.return_value = {"profiles": [], "catalog_text": "ok"}
+    api.memory_v1_post.return_value = {"result": True, "data": {"items": [{"memory_id": "m1"}]}}
+    api.memory_v1_get.return_value = {"profiles": [], "catalog_text": "ok"}
 
     auth_calls = []
 
@@ -915,7 +924,7 @@ def test_base_resource_manager_memory_request_hardening():
     )
     assert res_post == {"items": [{"memory_id": "m1"}]}
     assert auth_calls[-1]["bk_username"] == "alice"
-    post_kwargs = api.memory_v2_post.call_args.kwargs
+    post_kwargs = api.memory_v1_post.call_args.kwargs
     assert post_kwargs["path_params"] == {"subpath": "search"}
     assert post_kwargs["json"] == {"query": "hello"}
     sent_headers = post_kwargs["headers"]
@@ -933,15 +942,15 @@ def test_base_resource_manager_memory_request_hardening():
 
     res_get = manager.memory_request("GET", "context", username="alice", agent_code="ag-1", payload={"max_profiles": 5})
     assert res_get == {"profiles": [], "catalog_text": "ok"}
-    assert api.memory_v2_get.call_args.kwargs["params"] == {"max_profiles": 5}
+    assert api.memory_v1_get.call_args.kwargs["params"] == {"max_profiles": 5}
 
     with pytest.raises(ValueError, match="Unsupported"):
         manager.memory_request("PUT", "records/1", username="alice")
 
-    api.memory_v2_post.return_value = {"result": False, "data": {}}
+    api.memory_v1_post.return_value = {"result": False, "data": {}}
     with pytest.raises(RuntimeError, match="Memory request failed"):
         manager.memory_request("POST", "context", username="alice")
-    api.memory_v2_post.return_value = {"result": False, "data": {}, "message": "policy denied"}
+    api.memory_v1_post.return_value = {"result": False, "data": {}, "message": "policy denied"}
     with pytest.raises(RuntimeError, match="policy denied"):
         manager.memory_request("POST", "context", username="alice")
 
@@ -980,7 +989,7 @@ def test_base_resource_manager_rejects_traversal_and_privileged_subpaths(bad_sub
     manager = _StubResourceManager(tenant_id="t-1")
     with pytest.raises(ValueError):
         manager.memory_request("GET", bad_subpath, username="alice")
-    api.memory_v2_get.assert_not_called()
+    api.memory_v1_get.assert_not_called()
 
 
 @pytest.mark.parametrize(

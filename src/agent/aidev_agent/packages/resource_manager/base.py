@@ -432,15 +432,15 @@ class BaseResourceManager(abc.ABC):
         headers: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
-        """统一经 APIGW JWT 代理调用独立记忆服务 REST v2。"""
+        """统一经 APIGW JWT 代理调用独立记忆服务 REST v1。"""
         if not isinstance(username, str) or not username.strip():
             raise ValueError("Personal memory requires an authenticated username")
         normalized_method = method.strip().upper()
         op_map = {
-            "GET": "memory_v2_get",
-            "POST": "memory_v2_post",
-            "PATCH": "memory_v2_patch",
-            "DELETE": "memory_v2_delete",
+            "GET": "memory_v1_get",
+            "POST": "memory_v1_post",
+            "PATCH": "memory_v1_patch",
+            "DELETE": "memory_v1_delete",
         }
         if normalized_method not in op_map:
             raise ValueError(f"Unsupported memory HTTP method: {method}")
@@ -448,7 +448,7 @@ class BaseResourceManager(abc.ABC):
         clean_subpath = self._validate_memory_subpath(subpath)
         clean_headers = self._memory_headers(headers)
         clean_headers["X-Memory-User"] = username.strip()
-        effective_timeout = settings.BKAI_MEMORY_V2_TIMEOUT if timeout is None else timeout
+        effective_timeout = settings.BKAI_MEMORY_V1_TIMEOUT if timeout is None else timeout
 
         call_kwargs: dict[str, Any] = {
             "path_params": {"subpath": clean_subpath},

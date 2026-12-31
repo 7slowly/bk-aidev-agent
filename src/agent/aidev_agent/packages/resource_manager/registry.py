@@ -80,7 +80,7 @@ class ResourceManagerProtocol(Protocol):
         headers: dict | None = None,
         timeout: float | None = None,
     ) -> dict:
-        """统一调用独立记忆服务 REST v2 的单一传输接缝（负责身份头校验、鉴权注入与解包）。"""
+        """统一调用独立记忆服务 REST v1 的单一传输接缝（负责身份头校验、鉴权注入与解包）。"""
         ...
 
     def create_tool_approval(self, payload: dict, *, username: str | None = None, **kwargs) -> dict:

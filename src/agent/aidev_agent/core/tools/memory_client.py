@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""独立记忆服务 REST v2 协议适配器。每次调用绑定宿主提供的身份，工具无法覆盖。"""
+"""独立记忆服务 REST v1 协议适配器。每次调用绑定宿主提供的身份，工具无法覆盖。"""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _encode_memory_id(memory_id: str) -> str:
 
 @runtime_checkable
 class MemoryTransport(Protocol):
-    """独立记忆服务 REST v2 唯一传输端口（BaseResourceManager 直接满足本协议）。"""
+    """独立记忆服务 REST v1 唯一传输端口（BaseResourceManager 直接满足本协议）。"""
 
     def memory_request(
         self,

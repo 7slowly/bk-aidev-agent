@@ -16,18 +16,18 @@ from aidev_agent.config import settings
 
 
 class OpenApiGroup(OperationGroup):
-    # 独立记忆服务 REST v2 统一子路径代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v2/memory/）
-    memory_v2_get = bind_property(
-        Operation, name="memory_v2_get", method="GET", path="/openapi/aidev/memory/v2/{subpath}"
+    # 独立记忆服务 REST v1 统一子路径代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v1/memory/）
+    memory_v1_get = bind_property(
+        Operation, name="memory_v1_get", method="GET", path="/openapi/aidev/memory/v1/{subpath}"
     )
-    memory_v2_post = bind_property(
-        Operation, name="memory_v2_post", method="POST", path="/openapi/aidev/memory/v2/{subpath}"
+    memory_v1_post = bind_property(
+        Operation, name="memory_v1_post", method="POST", path="/openapi/aidev/memory/v1/{subpath}"
     )
-    memory_v2_patch = bind_property(
-        Operation, name="memory_v2_patch", method="PATCH", path="/openapi/aidev/memory/v2/{subpath}"
+    memory_v1_patch = bind_property(
+        Operation, name="memory_v1_patch", method="PATCH", path="/openapi/aidev/memory/v1/{subpath}"
     )
-    memory_v2_delete = bind_property(
-        Operation, name="memory_v2_delete", method="DELETE", path="/openapi/aidev/memory/v2/{subpath}"
+    memory_v1_delete = bind_property(
+        Operation, name="memory_v1_delete", method="DELETE", path="/openapi/aidev/memory/v1/{subpath}"
     )
 
     create_knowledgebase_query = bind_property(

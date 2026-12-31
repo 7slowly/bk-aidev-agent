@@ -206,7 +206,7 @@ def test_completed_history_and_session_date_filtering():
 def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkeypatch):
     """默认关闭引用审计，缺省回退至全局配置，显式 memory_settings 优先覆盖。"""
     # 默认配置为 False
-    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT", False)
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT", False)
     default_runtime = automatic_memory(
         manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
     )
@@ -227,7 +227,7 @@ def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkey
     assert explicit_on.enable_reference_audit is True
 
     # 全局配置为 True 或布尔字符串时，缺省继承为 True，但显式 False 可强制关闭
-    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT", "yes")
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT", "yes")
     inherited_on = automatic_memory(
         manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
     )

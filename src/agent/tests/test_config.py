@@ -91,7 +91,7 @@ def test_metrics_task_ttl_environment_override_and_minimum(monkeypatch, value, e
     ],
 )
 def test_memory_reference_audit_environment_default_and_override(monkeypatch, value, expected):
-    name = "BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT"
+    name = "BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT"
     monkeypatch.delenv(name, raising=False)
     if value is not None:
         monkeypatch.setenv(name, value)

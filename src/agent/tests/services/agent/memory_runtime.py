@@ -1,4 +1,4 @@
-"""测试入口默认补 `enabled=True`，并提供对齐真实 REST v2 响应契约的传输接缝夹具。"""
+"""测试入口默认补 `enabled=True`，并提供对齐真实 REST v1 响应契约的传输接缝夹具。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ def make_memory_manager(
     profiles: list[dict] | None = None,
     enabled_for_user: bool = True,
 ) -> MagicMock:
-    """构造满足单轨 `memory_request` 接缝且贴合真实 `src/memory` v2 schema 的测试 ResourceManager。"""
+    """构造满足单轨 `memory_request` 接缝且贴合真实 `src/memory` v1 schema 的测试 ResourceManager。"""
     manager = MagicMock()
     manager.tenant_id = "default"
     manager.memory_enabled_for_user.return_value = enabled_for_user

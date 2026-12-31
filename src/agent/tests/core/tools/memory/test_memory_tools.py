@@ -22,7 +22,7 @@ from aidev_agent.core.tools.memory_tools import (
 
 
 class _RecordingTransport:
-    """记录请求并返回符合纯三维 REST v2 契约的最小响应。"""
+    """记录请求并返回符合纯三维 REST v1 契约的最小响应。"""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []

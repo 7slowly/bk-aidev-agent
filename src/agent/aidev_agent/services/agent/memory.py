@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""标准 SDK 对话入口的记忆自动装配（单轨直连独立记忆服务 REST v2）。"""
+"""标准 SDK 对话入口的记忆自动装配（单轨直连独立记忆服务 REST v1）。"""
 
 import hashlib
 import json
@@ -196,7 +196,7 @@ def automatic_memory(
         raw_enable_audit = (
             memory_settings.get("enable_reference_audit")
             if memory_settings is not None and memory_settings.get("enable_reference_audit") is not None
-            else settings.BKAI_MEMORY_V2_ENABLE_REFERENCE_AUDIT
+            else settings.BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT
         )
         enable_reference_audit = _resolve_bool_setting(raw_enable_audit, default=False)
         read_only = _resolve_bool_setting(
@@ -222,9 +222,9 @@ def automatic_memory(
             l0_cache=l0_cache if l0_cache is not None else _PROCESS_L0_CACHE,
             cache_scope=_resolve_cache_scope(manager),
             best_effort=True,
-            request_timeout=float(settings.BKAI_MEMORY_V2_TIMEOUT),
-            write_timeout=float(settings.BKAI_MEMORY_V2_WRITE_TIMEOUT),
-            reference_timeout=float(settings.BKAI_MEMORY_V2_REFERENCE_TIMEOUT),
+            request_timeout=float(settings.BKAI_MEMORY_V1_TIMEOUT),
+            write_timeout=float(settings.BKAI_MEMORY_V1_WRITE_TIMEOUT),
+            reference_timeout=float(settings.BKAI_MEMORY_V1_REFERENCE_TIMEOUT),
             max_memories=min(overrides.get("max_memories", 5), MAX_MEMORIES_LIMIT),
             max_profiles=min(overrides.get("max_profiles", 12), MAX_PROFILES_LIMIT),
             max_context_chars=overrides.get("max_context_chars", 4000),

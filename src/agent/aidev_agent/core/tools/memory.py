@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""独立记忆服务 REST v2 智能体运行时（深度编排模块）。
+"""独立记忆服务 REST v1 智能体运行时（深度编排模块）。
 
 设计要点：
 - **唯一外部接缝（Port）**：`MemoryTransport.memory_request(method, subpath, ...)`，生产默认直接使用
   `BaseResourceManager`（满足协议，无需二次包装），单测注入内存适配器即可覆盖完整行为。
 - **Turn-0 L0 冻结**：仅对服务允许缓存的画像与目录冻结首轮快照，多轮对话保持 `system` 前缀字节不变，
-  既保护 KV prefix cache，又省去后续每轮重复 `POST /v2/memory/context`。
+  既保护 KV prefix cache，又省去后续每轮重复 `POST /v1/memory/context`。
 - **静态固定工具集**：默认暴露固定 5 扁平工具，只读态暴露固定 2 工具；返回紧凑纯文本，无嵌套 Schema。
 - **工具过程采集**：`_ingest_round` 采集本轮非记忆工具调用（`tool_call_id` / `tool_name` / 参数 / 结果）并
   随 `assistant.tool_calls` 上报 `sessions/rounds`，严格过滤所有记忆工具名。
