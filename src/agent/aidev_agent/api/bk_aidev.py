@@ -16,7 +16,7 @@ from aidev_agent.config import settings
 
 
 class OpenApiGroup(OperationGroup):
-    # 独立记忆服务 REST v1 统一子路径代理端点（经 APIGW 透传至 memory-service /api/aidev/memory/v1/memory/）
+    # 网关将相同的业务子路径转发到记忆服务 /api/aidev/memory/v1/。
     memory_v1_get = bind_property(
         Operation, name="memory_v1_get", method="GET", path="/openapi/aidev/memory/v1/{subpath}"
     )

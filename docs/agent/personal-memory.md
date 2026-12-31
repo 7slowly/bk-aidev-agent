@@ -26,11 +26,11 @@ SDK 在智能体配置启用时，每次请求实时探测平台 schema。平台
 
 取消、停止或运行错误时，尚未完成的流式片段也保存相应的 finish_reason，记忆回读会排除这些片段；聊天展示状态保持原有行为。已收到 model_end 的完整回答不会因随后取消而被追溯标为未完成。
 
-SDK 调用 `/openapi/aidev/agents/v1/memory/` 智能体运行时入口，沿用应用凭证，同时将每次调用的 username 写入网关认证字段 `bk_username`，按该用户解析 access_token。username 不保证自动存在：只配置应用凭证的宿主必须补齐真实认证用户，空值或纯空白在调用前被拒绝。网关与平台还会核对用户认证状态；`X-BKAIDEV-USER` 不能指定记忆归属，也不能用自定义认证头覆盖 ResourceManager 凭证。
+SDK 通过蓝鲸网关调用 `/openapi/aidev/memory/v1/{subpath}`。例如，预取上下文使用 `POST /openapi/aidev/memory/v1/context`，网关转发至 `POST /api/aidev/memory/v1/context`。平台内部直接使用后者。
 
 显式提供 access_token 时，ResourceManager 的 username 必须与该次调用用户一致。共享图的动态用户不能复用固定用户的 token，应使用可按用户解析凭证的 ResourceManager 或按请求创建绑定用户的实例。
 
-平台同时提供 `/openapi/aidev/private/v1/memory/` 用户入口，沿用用户态鉴权和个人 OAuth 支持；个人记忆不提供 app 类入口。两入口共用 `(tenant_id, username, agent_code)` 归属；同一用户在同一智能体内跨会话复用，其他智能体、用户或租户保持隔离。
+记忆服务使用网关确认的应用身份，优先取网关认证的用户。可信后端需要代传用户时，SDK 将本次调用的用户名写入 `X-Memory-User`。同一应用内的同一用户可跨会话复用个人记忆，其他用户和应用相互隔离。
 
 模型工具 FORGET 只接受 active 短期记忆；active 长期记忆只能在平台管理页由管理员遗忘。状态只有 active/inactive；inactive 历史只读，失效原因由平台独立保存。旧来源不能恢复失效记录，新的真实表达允许生成新 ID；普通遗忘不代表持续禁止记忆这类信息。SDK 动态采用平台 schema，不增加层级过滤或模型参数。topic 保留为辅助标签，正文是记忆内容的主要依据；此约定由平台工具与算法落实，SDK 不改写正文生成标签。
 
