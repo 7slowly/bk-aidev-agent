@@ -866,30 +866,12 @@ def test_is_complete_ai_message_rules(msg, expected):
     assert is_complete_ai_message(msg) is expected
 
 
-def test_memory_space_grant_follows_only_own_config(mocker):
-    manager = BaseResourceManager(app_code="helper", username="alice", tenant_id="t", access_token="fixture")
-    client = mocker.patch.object(manager, "get_client").return_value
-    client.api.memory_v2_post.return_value = {}
-    config = client.api.retrieve_agent_config
-    config.side_effect = [
-        {"data": {"memory_space_grant": "own", "name": "assistant"}},
-        {"data": {"memory_space_grant": "related"}},
-        RuntimeError("配置加载失败"),
-    ]
-    original = manager.memory_authorization_scope
-    assert manager.retrieve_agent_config("helper") == {"name": "assistant"}
-    assert manager.memory_authorization_scope != original
-    assert manager.retrieve_agent_config("related") == {}
-    manager.memory_request("POST", "search", username="alice", headers={"X-Memory-Space-Grant": "caller"})
-    assert client.api.memory_v2_post.call_args.kwargs["headers"] == {
-        "X-Memory-User": "alice",
-        "X-Memory-Space-Grant": "own",
-    }
-    with pytest.raises(RuntimeError):
-        manager.retrieve_agent_config("helper")
-    manager.memory_request("POST", "context", username="alice")
-    assert client.api.memory_v2_post.call_args.kwargs["headers"] == {"X-Memory-User": "alice"}
-    assert manager.memory_authorization_scope == original
+def test_config_discards_legacy_grant():
+    client = MagicMock()
+    client.api.retrieve_agent_config.return_value = {"data": {"name": "helper", "memory_space_grant": "legacy"}}
+    manager = BaseResourceManager(app_code="helper", app_secret="fixture")
+    manager.get_client = MagicMock(return_value=client)
+    assert manager.retrieve_agent_config("helper") == {"name": "helper"}
 
 
 def test_base_resource_manager_memory_request_hardening():
@@ -921,6 +903,7 @@ def test_base_resource_manager_memory_request_hardening():
             "Accept-Language": "zh-CN",
             "X-BKAIDEV-USER": "mallory",
             "X-Memory-Team-Write": "1",
+            "X-Memory-Space-Grant": "ignored",
             "X-Memory-Admin-Agent-Mode": "true",
             "X-Bkapi-JWT": "forged-jwt",
             "x-memory-end-user-id": "mallory",

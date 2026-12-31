@@ -243,7 +243,6 @@ class BaseResourceManager(abc.ABC):
         self.username = username
         self.tenant_id = tenant_id or resolve_app_tenant_id()
         self._extra = kwargs
-        self._memory_space_grant = ""
 
     def get_producer_runner(self) -> ProducerRunner | None:
         """可选 producer 策略；默认由 SDK 启动后台线程。"""
@@ -366,11 +365,6 @@ class BaseResourceManager(abc.ABC):
         )
         return client
 
-    @property
-    def memory_authorization_scope(self) -> str:
-        """不同应用和空间授权不能共用进程内目录快照。"""
-        return f"{self.app_code}:{hash(self._memory_space_grant)}"
-
     @staticmethod
     def _memory_headers(headers: dict | None) -> dict[str, str]:
         """按严格大小写不敏感白名单清洗记忆请求头，阻断认证、身份与提权头伪造。"""
@@ -454,8 +448,6 @@ class BaseResourceManager(abc.ABC):
         clean_subpath = self._validate_memory_subpath(subpath)
         clean_headers = self._memory_headers(headers)
         clean_headers["X-Memory-User"] = username.strip()
-        if self._memory_space_grant:
-            clean_headers["X-Memory-Space-Grant"] = self._memory_space_grant
         effective_timeout = settings.BKAI_MEMORY_V2_TIMEOUT if timeout is None else timeout
 
         call_kwargs: dict[str, Any] = {
@@ -615,16 +607,12 @@ class BaseResourceManager(abc.ABC):
             params["version"] = version
         if params:
             kwargs["params"] = params
-        if agent_code == self.app_code:
-            self._memory_space_grant = ""
         client = self.get_client()
         data = client.api.retrieve_agent_config(path_params={"agent_code": agent_code}, **kwargs).get("data", {})
-        if isinstance(data, dict):
-            # 授权仅在当前资源管理器内传递，不能进入智能体配置、会话或模型上下文。
+        # 滚动升级期间，旧平台返回的临时凭据也不能进入智能体配置。
+        if isinstance(data, dict) and "memory_space_grant" in data:
             data = dict(data)
-            grant = data.pop("memory_space_grant", "")
-            if agent_code == self.app_code:
-                self._memory_space_grant = grant if isinstance(grant, str) else ""
+            data.pop("memory_space_grant")
         return data
 
     def get_agent_observability(self, *, username: str, environment: str = "", **kwargs) -> dict:
@@ -721,6 +709,8 @@ class BaseResourceManager(abc.ABC):
         ]
         # 构造 agent_info：完整的原始配置字典（不对 otel_info 解码，保持原始数据）
         agent_info = dict(res)
+        if res.get("allowed_access") is False:
+            agent_info["memory_settings"] = {"enabled": False}
 
         # 兼容 related_tools 新协议：可能为 list[str] 或 dict{"tools": [...]}
         # 平台已将 APIGW 来源工具按 tool_type 合并下发到 tools，不再设置独立 apigws 键（唯一入口）。

@@ -389,3 +389,33 @@ def test_stateless_http_turns_share_frozen_l0_and_cooldown_across_resource_manag
         assert len(context_calls) == calls_after_err
     finally:
         reset_memory_runtime_caches()
+
+
+def test_team_directory_is_reloaded_after_access_changes():
+    class Manager(BaseResourceManager):
+        def __init__(self):
+            self.tenant_id = "tenant"
+            self.app_code = "helper"
+            self.catalog = "团队目录"
+
+        def memory_request(self, method, subpath, **kwargs):
+            if subpath == "context":
+                return {"catalog_text": self.catalog, "cacheable": False}
+            return {"items": []}
+
+    manager = Manager()
+    state = {"messages": [HumanMessage(id="grant", content="查资料")]}
+
+    def build():
+        return automatic_memory(
+            manager, "alice", "grant", [], [], agent_code="helper", memory_settings={"enabled": True}
+        )
+
+    runtime = build()
+    prepared = {**state, **runtime.prepare(state)}
+    assert runtime.prepared_context(prepared)["catalog_text"] == "团队目录"
+    manager.catalog = ""
+    assert build().prepared_context(prepared) is None
+    assert runtime.prepare(state)["memory"]["catalog_text"] == ""
+    assert runtime.prepared_context(prepared) is None
+    assert build().prepare(state)["memory"]["catalog_text"] == ""

@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Optional
 
 import pytest
+
 from aidev_agent.packages.langchain_core.retrievers.bk_retriever import BkRetriever
 from aidev_agent.packages.resource_manager.base import BaseResourceManager
 from aidev_agent.pydantic_models import KnowledgeSettings, ModelContextSettings
@@ -143,6 +144,13 @@ class _StubResourceManager(BaseResourceManager):
 # ---------------------------------------------------------------------------
 # 基础契约测试
 # ---------------------------------------------------------------------------
+
+
+def test_denied_agent_access_disables_memory():
+    raw = {**_build_raw(), "allowed_access": False, "memory_settings": {"enabled": True}}
+    config = _StubResourceManager(raw_factory=lambda *_: raw).get_agent_config("a1")
+    assert config.agent_info["memory_settings"] == {"enabled": False}
+    assert raw["memory_settings"]["enabled"] is True
 
 
 def test_get_agent_config_calls_retrieve_each_time():

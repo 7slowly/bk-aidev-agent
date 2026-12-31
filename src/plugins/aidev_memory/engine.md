@@ -4,7 +4,7 @@
 
 ## 在一个进程里使用
 
-在 `src/plugins/aidev_memory_engine` 目录准备依赖后运行下面的例子。默认使用内存库，传文件路径即可在重启后恢复。
+在 `src/plugins/aidev_memory` 目录准备依赖后运行下面的例子。默认使用内存库，传文件路径即可在重启后恢复。
 
 ```python
 from aidev_memory_engine import MemoryEngine

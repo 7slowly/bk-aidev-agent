@@ -4,7 +4,7 @@
 设计要点：
 - **唯一外部接缝（Port）**：`MemoryTransport.memory_request(method, subpath, ...)`，生产默认直接使用
   `BaseResourceManager`（满足协议，无需二次包装），单测注入内存适配器即可覆盖完整行为。
-- **Turn-0 L0 冻结**：同一会话首轮拉取 L0 画像与目录快照并冻结在内存，多轮对话保持 `system` 前缀字节不变，
+- **Turn-0 L0 冻结**：仅对服务允许缓存的画像与目录冻结首轮快照，多轮对话保持 `system` 前缀字节不变，
   既保护 KV prefix cache，又省去后续每轮重复 `POST /v2/memory/context`。
 - **静态固定工具集**：默认暴露固定 5 扁平工具，只读态暴露固定 2 工具；返回紧凑纯文本，无嵌套 Schema。
 - **工具过程采集**：`_ingest_round` 采集本轮非记忆工具调用（`tool_call_id` / `tool_name` / 参数 / 结果）并
@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -209,6 +210,7 @@ class MemoryRuntime:
         self.read_only = bool(read_only)
         self.cooldown: FailureCooldown = cooldown if cooldown is not None else FailureCooldown()
         self.l0_cache: L0SnapshotCache = l0_cache if l0_cache is not None else L0SnapshotCache()
+        self._context_id: str | None = None
         self._cache_scope: int | str = cache_scope if cache_scope is not None else id(self.transport)
         self.best_effort = best_effort
         self.max_profiles = min(MAX_PROFILES_LIMIT, max(1, int(max_profiles)))
@@ -421,7 +423,8 @@ class MemoryRuntime:
         return ctx_bundle, ctx_error, search_items, search_error
 
     def prepare(self, state: dict, config: RunnableConfig | None = None) -> dict:
-        """首轮并行加载并冻结 L0 上下文，后续轮次复用冻结 L0 且仅执行 L1 预检索。"""
+        """按服务端缓存策略复用静态上下文，动态授权的目录每轮重新获取。"""
+        self._context_id = None
         empty: dict[str, Any] = {"scope": [], "profiles": [], "catalog_text": "", "hits": []}
         cooldown_key: CooldownKey | None = None
         try:
@@ -462,7 +465,11 @@ class MemoryRuntime:
                     if isinstance(item, dict) and item.get("memory_id")
                 ]
                 catalog_text = str((context_bundle or {}).get("catalog_text") or "").strip()
-                self._freeze_l0(l0_key, profiles=profiles, catalog_text=catalog_text)
+                if (context_bundle or {}).get("cacheable", True) is True:
+                    self._freeze_l0(l0_key, profiles=profiles, catalog_text=catalog_text)
+                else:
+                    # 动态授权的目录和命中只在本次预取内有效，不能随会话快照跨轮复用。
+                    self._context_id = uuid.uuid4().hex
             else:
                 profiles = frozen_l0["profiles"]
                 catalog_text = frozen_l0["catalog_text"]
@@ -473,6 +480,8 @@ class MemoryRuntime:
                 "catalog_text": catalog_text,
                 "hits": [],
             }
+            if self._context_id:
+                prepared["context_id"] = self._context_id
             if search_error is not None:
                 if not self.best_effort:
                     raise search_error
@@ -505,7 +514,7 @@ class MemoryRuntime:
         try:
             scope, _ = self.input_scope(state, config)
             prepared = state.get("memory") or {}
-            if not scope or prepared.get("scope") != scope:
+            if not scope or prepared.get("scope") != scope or prepared.get("context_id") != self._context_id:
                 return None
             profiles = prepared.get("profiles") or []
             catalog_text = str(prepared.get("catalog_text") or "").strip()
