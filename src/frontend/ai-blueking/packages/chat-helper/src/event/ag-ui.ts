@@ -52,6 +52,7 @@ import {
   type IRawEvent,
   type IRunErrorEvent,
   type IRunFinishedEvent,
+  type IRunInitializationCustomValue,
   type IRunStartedEvent,
   type IStateDeltaEvent,
   type IStateSnapshotEvent,
@@ -79,10 +80,12 @@ import {
   IApprovalResultCustomValue,
   IFlowAgentRestartCustomValue,
   RunFinishedOutcomeType,
+  RunInitializationStatus,
 } from './type';
 import {
   transferMessageApi2Message
 } from '../http/transform'
+import { stampTraceIdIfEmpty } from '../message/trace-id';
 import { getActiveStreamTicket, lookupTranscriptController } from '../message/transcript-internal';
 
 import type { ISSEProtocol } from '../http/fetch';
@@ -99,6 +102,8 @@ export class AGUIProtocol implements ISSEProtocol {
   private onStartCallback?: () => void;
   /** 记录由 SSE 文本流（START / CHUNK）创建的临时用户消息占位，区分于快照/落库规范消息 */
   private sseUserProjections = new WeakSet<IMessage>();
+  /** 本轮 RUN_STARTED.traceId；空表示本轮没有可写入的 id，不擦已打戳消息 */
+  private currentRunTraceId = '';
 
   constructor(params?: {
     onDone?: () => void;
@@ -198,6 +203,9 @@ export class AGUIProtocol implements ISSEProtocol {
         break;
       case CustomEventName.SteerAccepted:
         this.handleSteerAcceptedCustomEvent(event);
+        break;
+      case CustomEventName.RunInitialization:
+        this.handleRunInitializationCustomEvent(event);
         break;
       default:
         break;
@@ -384,6 +392,38 @@ export class AGUIProtocol implements ISSEProtocol {
   }
 
   /**
+   * 自定义事件 处理本轮执行前初始化提示（CUSTOM name = 'run.initialization'）
+   * 最新消息已是 run.initialization 活动消息时原地覆盖更新，否则新增一条活动消息。
+   */
+  handleRunInitializationCustomEvent(event: ICustomEvent) {
+    const RUN_INITIALIZATION_STATUS_MAP: Record<RunInitializationStatus, MessageStatus> = {
+      [RunInitializationStatus.Started]: MessageStatus.Streaming,
+      [RunInitializationStatus.Succeeded]: MessageStatus.Complete,
+      [RunInitializationStatus.Failed]: MessageStatus.Error,
+    };
+    const value = event.value as IRunInitializationCustomValue;
+    const status = RUN_INITIALIZATION_STATUS_MAP[value.status];
+    const list = this.messageModule.list.value;
+    const lastMessage = list[list.length - 1];
+    if (
+      lastMessage &&
+      lastMessage.role === MessageRole.Activity &&
+      lastMessage.activityType === ActivityType.RunInitialization
+    ) {
+      lastMessage.content = value;
+      lastMessage.status = status;
+      return;
+    }
+
+    this.messageModule.plusMessage({
+      role: MessageRole.Activity,
+      activityType: ActivityType.RunInitialization,
+      content: value,
+      status,
+    });
+  }
+
+  /**
    * 处理运行错误事件
    */
   handleRunErrorEvent(event: IRunErrorEvent) {
@@ -430,9 +470,13 @@ export class AGUIProtocol implements ISSEProtocol {
 
   /**
    * 处理运行开始事件
+   * 仅从 RUN_STARTED.traceId 更新本轮 id；回放事件忽略。空值清空本轮 id，不擦已打戳消息。
    */
-  handleRunStartedEvent(_event: IRunStartedEvent) {
-    // 运行开始，可以在这里初始化相关状态
+  handleRunStartedEvent(event: IRunStartedEvent) {
+    if (event.resume_replay === true) {
+      return;
+    }
+    this.currentRunTraceId = typeof event.traceId === 'string' ? event.traceId.trim() : '';
   }
 
   /**
@@ -587,7 +631,7 @@ export class AGUIProtocol implements ISSEProtocol {
       return;
     }
     const message = this.messageModule.getCurrentLoadingMessage();
-    if (message) {
+    if (message && message.role === MessageRole.Assistant) {
       message.content += event.delta || '';
     } else {
       this.messageModule.plusMessage({
@@ -887,6 +931,14 @@ export class AGUIProtocol implements ISSEProtocol {
       default:
         break;
     }
+    this.stampCurrentRunTraceId();
+  }
+
+  private stampCurrentRunTraceId() {
+    if (!this.messageModule?.list) {
+      return;
+    }
+    stampTraceIdIfEmpty(this.messageModule.list.value, this.currentRunTraceId);
   }
 
   onStart() {

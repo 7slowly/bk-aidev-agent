@@ -10,14 +10,16 @@ import socket as socket_mod
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, suppress
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from threading import Event as ThreadEvent
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import requests
 from django.conf import settings
+from opentelemetry import trace
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from urllib3.exceptions import HTTPError
 
@@ -27,11 +29,28 @@ _SERVING_PATH = "/api/aidev/channel-gateway/runtime/serving/"
 _MAX_NDJSON_LINE_BYTES = 1024 * 1024
 _MAX_SYNC_EVENTS = 10000
 _MAX_SYNC_OUTPUT_BYTES = 4 * 1024 * 1024
-_MAX_OTEL_TARGETS = 4
+_MAX_OTEL_TARGETS = 8
 _MAX_OTEL_FIELD_LENGTH = 512
 _OTEL_PROTOCOLS = frozenset({"grpc", "http"})
 _GRPC_OTEL_SCHEMES = frozenset({"", "http", "https", "grpc", "grpcs"})
 _HTTP_OTEL_SCHEMES = frozenset({"http", "https"})
+_T = TypeVar("_T")
+
+
+def iter_in_context(
+    generator: Generator[_T, None, None],
+    ctx: Context,
+) -> Generator[_T, None, None]:
+    """逐步在指定 Context 中推进生成器，每次 yield 或关闭后严格恢复调用方线程上下文。"""
+    try:
+        while True:
+            try:
+                item = ctx.run(next, generator)
+            except StopIteration:
+                return
+            yield item
+    finally:
+        ctx.run(generator.close)
 
 
 def _iter_ndjson(response: requests.Response):
@@ -70,7 +89,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"true", "1", "yes"}
 
 
-def _normalize_otel_target(endpoint: Any, token: Any, protocol: Any) -> dict[str, str] | None:
+def _normalize_otel_target(
+    endpoint: Any,
+    token: Any,
+    protocol: Any,
+    *,
+    capture_content: Any = True,
+) -> dict[str, Any] | None:
     if not isinstance(endpoint, str) or not isinstance(token, str) or not isinstance(protocol, str):
         return None
     endpoint = endpoint.strip()
@@ -89,8 +114,8 @@ def _normalize_otel_target(endpoint: Any, token: Any, protocol: Any) -> dict[str
         or "#" in endpoint
     ):
         return None
-    parsed = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
     try:
+        parsed = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
         port = parsed.port
     except ValueError:
         return None
@@ -101,20 +126,25 @@ def _normalize_otel_target(endpoint: Any, token: Any, protocol: Any) -> dict[str
             return None
     elif parsed.scheme not in _GRPC_OTEL_SCHEMES or parsed.path not in ("", "/"):
         return None
-    return {"endpoint": endpoint, "token": token, "protocol": protocol_norm}
+    return {
+        "endpoint": endpoint,
+        "token": token,
+        "protocol": protocol_norm,
+        "capture_content": capture_content is not False,
+    }
 
 
-def _parse_otel_endpoints_env(raw: str) -> list[dict[str, str]]:
+def _parse_otel_endpoints_env(raw: str, *, default_capture_content: bool = True) -> list[dict[str, Any]]:
     text = raw.strip()
     if not text:
         return []
     default_token = os.getenv("BKAI_AGENT_OTEL_TOKEN", "")
     default_protocol = os.getenv("BKAI_AGENT_OTEL_EXPORTER_TYPE", "grpc")
-    candidates: list[tuple[Any, Any, Any]] = []
+    candidates: list[tuple[Any, Any, Any, Any]] = []
     if text.startswith("["):
         try:
             parsed = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             logger.warning("Ignoring invalid BKAI_AGENT_OTEL_ENDPOINTS JSON")
             return []
         if not isinstance(parsed, list):
@@ -122,38 +152,51 @@ def _parse_otel_endpoints_env(raw: str) -> list[dict[str, str]]:
         for item in parsed:
             if not isinstance(item, dict):
                 continue
+            item_capture = item.get("capture_content", default_capture_content)
             candidates.append(
                 (
                     item.get("url") or item.get("endpoint"),
                     item.get("token", default_token),
                     item.get("exporter_type") or item.get("protocol") or default_protocol,
+                    item_capture if isinstance(item_capture, bool) else default_capture_content,
                 )
             )
     else:
         for url in text.split(","):
             if url.strip():
-                candidates.append((url.strip(), default_token, default_protocol))
-    targets: list[dict[str, str]] = []
-    for endpoint, token, protocol in candidates:
-        normalized = _normalize_otel_target(endpoint, token, protocol)
+                candidates.append((url.strip(), default_token, default_protocol, default_capture_content))
+    targets: list[dict[str, Any]] = []
+    for endpoint, token, protocol, capture_content in candidates:
+        normalized = _normalize_otel_target(endpoint, token, protocol, capture_content=capture_content)
         if normalized is not None:
             targets.append(normalized)
     return targets
 
 
-def collect_caller_otel_targets() -> list[dict[str, str]]:
+def collect_caller_otel_targets() -> list[dict[str, Any]]:
     """采集当前薄壳 SaaS 应用自身的 OTEL 上报目标，供 Channel Gateway 转发给新建沙箱。"""
     if not _env_bool("BKAI_AGENT_OTEL_ENABLED", True):
         return []
-    raw_targets: list[dict[str, str]] = []
-    raw_targets.extend(_parse_otel_endpoints_env(os.getenv("BKAI_AGENT_OTEL_ENDPOINTS", "")))
+    default_capture_content = _env_bool("BKAI_AGENT_OTEL_CAPTURE_CONTENT", True)
+    raw_targets: list[dict[str, Any]] = []
+    raw_targets.extend(
+        _parse_otel_endpoints_env(
+            os.getenv("BKAI_AGENT_OTEL_ENDPOINTS", ""),
+            default_capture_content=default_capture_content,
+        )
+    )
     if _env_bool("BKAI_AGENT_APM_OTEL_ENABLED", False):
         apm_endpoint = os.getenv("OTEL_GRPC_URL") or os.getenv("BKAPP_OTEL_GRPC_HOST") or ""
         apm_token = os.getenv("OTEL_BK_DATA_TOKEN") or os.getenv("BKAPP_OTEL_BK_DATA_TOKEN") or ""
-        apm_target = _normalize_otel_target(apm_endpoint, apm_token, "grpc")
+        apm_target = _normalize_otel_target(
+            apm_endpoint,
+            apm_token,
+            "grpc",
+            capture_content=default_capture_content,
+        )
         if apm_target is not None:
             raw_targets.append(apm_target)
-    deduplicated: list[dict[str, str]] = []
+    deduplicated: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for target in raw_targets:
         identity = (target["endpoint"].rstrip("/"), target["protocol"], target["token"])
@@ -186,7 +229,11 @@ def _heartbeat_event() -> dict[str, Any]:
 class _ServingEventStream:
     """可安全中止底层 HTTP 响应的 NDJSON 事件流包装器，避免客户端断连后阻塞线程池或跨线程竞态关闭。"""
 
-    def __init__(self, response: Any, iterator: Generator[dict[str, Any], None, None]) -> None:
+    def __init__(
+        self, response: Any, iterator: Generator[dict[str, Any], None, None], span: trace.Span = trace.INVALID_SPAN
+    ) -> None:
+        self._span = span
+        self._end_lock = Lock()
         self._response = response
         self._iterator = iterator
         self._aborted = ThreadEvent()
@@ -197,7 +244,28 @@ class _ServingEventStream:
     def __next__(self) -> dict[str, Any]:
         if self._aborted.is_set():
             raise StopIteration
-        return next(self._iterator)
+        try:
+            event = next(self._iterator)
+        except StopIteration:
+            self._finish()
+            raise
+        except BaseException:
+            self._finish(error=True)
+            raise
+        if event["type"] == "RUN_ERROR":
+            with self._end_lock:
+                if self._span is not None:
+                    self._span.set_status(trace.StatusCode.ERROR)
+        return event
+
+    def _finish(self, *, error: bool = False) -> None:
+        with self._end_lock:
+            if self._span is None:
+                return
+            span, self._span = self._span, None
+        if error:
+            span.set_status(trace.StatusCode.ERROR)
+        span.end()
 
     def _shutdown_underlying_socket(self) -> bool:
         raw = getattr(self._response, "raw", None)
@@ -218,12 +286,14 @@ class _ServingEventStream:
         if self._aborted.is_set():
             return
         self._aborted.set()
+        self._finish()
         if not self._shutdown_underlying_socket():
             with suppress(Exception):
                 self._response.close()
 
     def close(self) -> None:
         self._aborted.set()
+        self._finish()
         with suppress(Exception):
             self._iterator.close()
         with suppress(Exception):
@@ -254,7 +324,17 @@ class HeartbeatStreamBridge:
         self,
         events: Iterator[dict[str, Any]] | Callable[[], Iterator[dict[str, Any]]],
     ) -> Iterator[dict[str, Any]]:
-        with_context = copy_context()
+        # 在同步调用阶段立即捕获调用方上下文，避免 StreamingHttpResponse 返回后 Span 已 detach。
+        # 工作线程与消费线程分别持有独立拷贝，避免并发进入同一 Context 实例触发 RuntimeError。
+        worker_context = copy_context()
+        consumer_context = worker_context.copy()
+        return iter_in_context(self._stream_events(events, worker_context), consumer_context)
+
+    def _stream_events(
+        self,
+        events: Iterator[dict[str, Any]] | Callable[[], Iterator[dict[str, Any]]],
+        worker_context: Context,
+    ) -> Generator[dict[str, Any], None, None]:
         cancelled = ThreadEvent()
         stream_lock = Lock()
         opened_stream: list[Iterator[dict[str, Any]]] = []
@@ -291,7 +371,7 @@ class HeartbeatStreamBridge:
                 _close_in_owner(stream)
                 raise
 
-        first = self._executor.submit(with_context.run, _read_first)
+        first = self._executor.submit(worker_context.run, _read_first)
         try:
             # 进流立即发送首个心跳包，确保 HTTP SSE 响应头即时刷出。
             yield _heartbeat_event()
@@ -431,6 +511,7 @@ class ChannelGatewayServingClient:
         tenant_id: str = "",
         username: str = "",
         language: str = "zh-CN",
+        images: list[dict[str, str]] | None = None,
         otel_targets: list[dict[str, str]] | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         payload: dict[str, Any] = {
@@ -442,25 +523,47 @@ class ChannelGatewayServingClient:
             payload["agent_code"] = agent_code
         if version:
             payload["version"] = version
+        if images:
+            payload["images"] = images
         resolved_otel_targets = collect_caller_otel_targets() if otel_targets is None else otel_targets
         if resolved_otel_targets:
             payload["otel_targets"] = resolved_otel_targets
 
         headers = self.build_headers(access_token=access_token, tenant_id=tenant_id, username=username)
         headers["Accept-Language"] = language
+        span = trace.get_tracer(__name__).start_span(
+            "POST " + _SERVING_PATH,
+            kind=trace.SpanKind.CLIENT,
+            attributes={"http.request.method": "POST", "url.path": _SERVING_PATH},
+        )
         try:
-            response = requests.post(
-                self.serving_url(),
-                json=payload,
-                headers=headers,
-                stream=True,
-                allow_redirects=False,
-                timeout=(10, self.timeout),
-            )
+            ctx = trace.set_span_in_context(span)
+            _PROPAGATOR.inject(headers, context=ctx)
+            client = span.get_span_context()
+            if client.is_valid and client != trace.get_current_span().get_span_context():
+                headers["X-Aidev-Serving-Span"] = trace.format_span_id(client.span_id)
+            return self._open_stream(payload, headers, session_code, run_id, span)
+        except BaseException:
+            span.set_status(trace.StatusCode.ERROR)
+            span.end()
+            raise
+
+    def _open_stream(self, payload, headers, session_code, run_id, span):
+        try:
+            with suppress_http_instrumentation():
+                response = requests.post(
+                    self.serving_url(),
+                    json=payload,
+                    headers=headers,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(10, self.timeout),
+                )
         except requests.RequestException as exc:
             logger.warning("Channel Gateway request failed: %s", type(exc).__name__)
             raise ChannelGatewayError("调用 Channel Gateway 失败", status_code=502) from exc
 
+        span.set_attribute("http.response.status_code", response.status_code)
         if not 200 <= response.status_code < 300:
             try:
                 detail = ""
@@ -481,7 +584,7 @@ class ChannelGatewayServingClient:
                 response.close()
 
         return _ServingEventStream(
-            response, self._iter_serving_events(response, session_code=session_code, run_id=run_id)
+            response, self._iter_serving_events(response, session_code=session_code, run_id=run_id), span
         )
 
     def _iter_serving_events(

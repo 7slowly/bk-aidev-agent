@@ -54,6 +54,7 @@ import type {
   IModelOption,
   IToolBtn,
   Message,
+  MessageToolsConfig,
   RenderMode,
   TagSchema,
 } from '@blueking/chat-x';
@@ -305,7 +306,7 @@ export interface AIBluekingProps {
   models?: ILlmItem[] | IModelOption[];
   /** 是否启用选中文本弹窗（与 info conversationSettings.enableWordSelectionPopup 联动） */
   enablePopup?: boolean;
-  /** 是否允许生成中回车提交改道指令（默认 true）。关闭时或智能体类型为 flow 时，生成中仅可停止。 */
+  /** 是否允许生成中回车提交改道指令（默认 true）。与 agent/info `session_steer` 取与；关闭时生成中仅可停止。 */
   enableSteer?: boolean;
   /** 接口错误时是否自动弹出 Message 提示，默认 true；设为 false 可自行通过 sdk-error 事件处理（统一错误出口控制） */
   errorToast?: boolean;
@@ -332,10 +333,10 @@ export interface AIBluekingProps {
    */
   messageTools?: IToolBtn[];
   /**
-   * 自定义 AI 消息反馈工具组（like/unlike/delete 一排），透传至 ChatBot / ChatContainer
-   * 合并规则同 messageTools
+   * 自定义 AI 消息反馈工具组，可传数组或按助手消息组返回数组的函数。
+   * 按 id 与内置项合并，更多菜单由小鲸根据当前消息组追加。
    */
-  updateTools?: IToolBtn[];
+  updateTools?: MessageToolsConfig;
   /** 是否隐藏默认触发器 */
   hideDefaultTrigger?: boolean;
 

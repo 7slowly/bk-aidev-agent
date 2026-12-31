@@ -5,9 +5,11 @@ import {
   createMockChatHelper,
   createMockChatBusinessManager,
   createMockSessionBusinessManager,
+  createTraceMessage,
 } from '../../../__tests__/helpers';
 
 vi.mock('@blueking/chat-x', () => ({
+  MessageRole: { Assistant: 'assistant' },
   MessageStatus: { Streaming: 'streaming', Complete: 'complete' },
   MessageToolsStatus: { Disabled: 'disabled' },
 }));
@@ -15,6 +17,13 @@ vi.mock('@blueking/chat-x', () => ({
 import { useChatbotState } from '../use-chatbot-state';
 import type { UseChatbotStateParams } from '../use-chatbot-state';
 import type { ChatBotProps } from '../../types';
+import type { IAgentInfo } from '@blueking/chat-helper';
+import type { IToolBtn, MessageToolsConfig, MessageToolsResolver } from '@blueking/chat-x';
+
+function getGroupResolver(config: MessageToolsConfig | undefined): MessageToolsResolver {
+  if (typeof config !== 'function') throw new Error('应提供按组解析的 updateTools');
+  return config;
+}
 
 function createParams(overrides: Partial<UseChatbotStateParams> = {}): UseChatbotStateParams {
   return {
@@ -183,53 +192,169 @@ describe('useChatbotState', () => {
     });
   });
 
-  describe('claw agent toolbar hiding', () => {
-    const setAgentType = (agentType?: string) => {
+  describe('chat features', () => {
+    const setInfo = (info: IAgentInfo) => {
       const chatHelper = shallowRef(createMockChatHelper());
-      (chatHelper.value.agent.info as any).value = agentType === undefined ? {} : { agentType };
+      chatHelper.value.agent.info.value = info;
       return chatHelper;
     };
 
-    it('should hide rebuild/edit/delete when agentType is claw', () => {
-      const params = createParams({ chatHelper: setAgentType('claw'), props: {} as ChatBotProps });
-      const { effectiveMessageTools, effectiveUpdateTools, effectiveUserMessageTools } = useChatbotState(params);
-      expect(effectiveMessageTools.value).toEqual([{ id: 'rebuild', hidden: true }]);
-      expect(effectiveUpdateTools.value).toEqual([{ id: 'delete', hidden: true }]);
-      expect(effectiveUserMessageTools.value).toEqual([
-        { id: 'edit', hidden: true },
-        { id: 'delete', hidden: true },
-      ]);
-    });
-
-    it('should prepend claw hidden flags so they take precedence over consumer tools', () => {
+    it('maps capabilities onto ChatContainer features', () => {
       const params = createParams({
-        chatHelper: setAgentType('claw'),
-        props: {
-          messageTools: [{ id: 'rebuild', name: '重新生成' }],
-          updateTools: [{ id: 'delete', name: '删除' }],
-        } as ChatBotProps,
+        chatHelper: setInfo({
+          agentType: 'single',
+          capabilities: {
+            sessionSteer: false,
+            messageEdit: true,
+            messageDelete: true,
+            messageRebuild: false,
+            sessionFork: false,
+          },
+        }),
+        props: { enableSteer: true, enableMessageCollapse: false } as ChatBotProps,
       });
-      const { effectiveMessageTools, effectiveUpdateTools } = useChatbotState(params);
-      expect(effectiveMessageTools.value?.[0]).toEqual({ id: 'rebuild', hidden: true });
-      expect(effectiveUpdateTools.value?.[0]).toEqual({ id: 'delete', hidden: true });
+      const { chatFeatures } = useChatbotState(params);
+      expect(chatFeatures.value).toMatchObject({
+        sessionSteer: false,
+        messageEdit: true,
+        messageDelete: true,
+        messageRebuild: false,
+        sessionFork: false,
+        fileUpload: true,
+        messageCollapse: false,
+      });
     });
 
-    it('should pass through consumer tools when agentType is single', () => {
+    it('defaults missing message capabilities to on and closes steer for flow', () => {
+      const params = createParams({
+        chatHelper: setInfo({ agentType: 'flow' }),
+        props: { enableSteer: true } as ChatBotProps,
+      });
+      const { chatFeatures } = useChatbotState(params);
+      expect(chatFeatures.value).toMatchObject({
+        sessionSteer: false,
+        messageEdit: true,
+        messageDelete: true,
+        messageRebuild: true,
+        sessionFork: true,
+      });
+    });
+
+    it('keeps claw from enabling edit, delete and rebuild', () => {
+      const params = createParams({
+        chatHelper: setInfo({
+          agentType: 'claw',
+          capabilities: {
+            sessionSteer: true,
+            messageEdit: true,
+            messageDelete: true,
+            messageRebuild: true,
+            sessionFork: true,
+          },
+        }),
+        props: { enableSteer: true } as ChatBotProps,
+      });
+      const { chatFeatures, effectiveMessageTools } = useChatbotState(params);
+      expect(chatFeatures.value).toMatchObject({
+        sessionSteer: true,
+        messageEdit: false,
+        messageDelete: false,
+        messageRebuild: false,
+        sessionFork: true,
+      });
+      expect(effectiveMessageTools.value).toBeUndefined();
+    });
+
+    it('AND enableSteer with sessionSteer', () => {
+      const params = createParams({
+        chatHelper: setInfo({ capabilities: { sessionSteer: true } }),
+        props: { enableSteer: false } as ChatBotProps,
+      });
+      const { chatFeatures } = useChatbotState(params);
+      expect(chatFeatures.value.sessionSteer).toBe(false);
+    });
+
+    it('maps msgObservability onto messageObservability and defaults it off', () => {
+      const closed = useChatbotState(createParams({ chatHelper: setInfo({ agentType: 'single' }) }));
+      expect(closed.chatFeatures.value.messageObservability).toBe(false);
+      expect(closed.effectiveUpdateTools.value).toBeUndefined();
+
+      const opened = useChatbotState(
+        createParams({
+          chatHelper: setInfo({ capabilities: { msgObservability: true } }),
+        }),
+      );
+      expect(opened.chatFeatures.value.messageObservability).toBe(true);
+    });
+
+    it('按组追加更多，旧消息无 ID 时保留原工具，不从其他组补位', () => {
+      const chatHelper = setInfo({ capabilities: { msgObservability: true } });
+      const tools = [{ id: 'collect' }];
+      const { effectiveUpdateTools } = useChatbotState(createParams({ chatHelper, props: { updateTools: tools } }));
+      const resolve = getGroupResolver(effectiveUpdateTools.value);
+
+      const withId = resolve([createTraceMessage('T1'), createTraceMessage()]);
+      expect(withId.map(tool => tool.id)).toEqual(['collect', 'more']);
+      expect(withId[1].menuItems?.map(item => item.id)).toEqual(['copyRequestId']);
+      expect(resolve([createTraceMessage('  ')])).toEqual([{ id: 'collect' }]);
+      expect(tools).toEqual([{ id: 'collect' }]);
+    });
+
+    it('L2 异步更新或失效只改变 Agent 观测，L1 关闭恢复业务原配置', () => {
+      const chatHelper = setInfo({ capabilities: { msgObservability: true } });
+      const { agent } = chatHelper.value;
+      const { effectiveUpdateTools } = useChatbotState(createParams({ chatHelper }));
+      const menuIds = (): Array<IToolBtn['id']> => {
+        const resolve = getGroupResolver(effectiveUpdateTools.value);
+        return resolve([createTraceMessage('T1'), createTraceMessage('T2')])[0].menuItems?.map(item => item.id) ?? [];
+      };
+
+      expect(menuIds()).toEqual(['copyRequestId']);
+      agent.observability.value.traceUrlTemplate = 'https://bkmonitor.example.com/?trace_id={trace_id}';
+      expect(menuIds()).toEqual(['copyRequestId']);
+      agent.observability.value.enabled = true;
+      expect(menuIds()).toEqual(['copyRequestId', 'agentObservation']);
+      agent.observability.value.traceUrlTemplate = 'https://bkmonitor.example.com/';
+      expect(menuIds()).toEqual(['copyRequestId']);
+      agent.info.value = { capabilities: { msgObservability: false } };
+      expect(effectiveUpdateTools.value).toBeUndefined();
+    });
+
+    it('保留宿主的按组工具，观测保留 ID 不重复或绕过显隐条件', () => {
+      const chatHelper = setInfo({ capabilities: { msgObservability: true } });
+      const updateTools: MessageToolsResolver = messages => [
+        { id: 'more' },
+        { id: 'agentObservation' },
+        { id: 'collect', name: String(messages[0].id) },
+      ];
+      const { effectiveUpdateTools, effectiveMessageTools } = useChatbotState(
+        createParams({ chatHelper, props: { updateTools, messageTools: [{ id: 'copyRequestId' }, { id: 'save' }] } }),
+      );
+      const resolve = getGroupResolver(effectiveUpdateTools.value);
+      expect(effectiveMessageTools.value).toEqual([{ id: 'save' }]);
+      expect(resolve([createTraceMessage()])).toEqual([{ id: 'collect', name: 'assistant' }]);
+      const tools = resolve([createTraceMessage('T2')]);
+      expect(tools.map(tool => tool.id)).toEqual(['collect', 'more']);
+      expect(tools[0].name).toBe('T2');
+      expect(tools[1].menuItems?.map(item => item.id)).toEqual(['copyRequestId']);
+    });
+
+    it('兼容没有 observability 的外部 helper，保留复制请求 ID', () => {
+      const chatHelper = setInfo({ capabilities: { msgObservability: true } });
+      Reflect.deleteProperty(chatHelper.value.agent, 'observability');
+      const { effectiveUpdateTools } = useChatbotState(createParams({ props: { chatHelper: chatHelper.value } }));
+      const resolve = getGroupResolver(effectiveUpdateTools.value);
+      expect(resolve([createTraceMessage('T1')])[0].menuItems?.map(item => item.id)).toEqual(['copyRequestId']);
+    });
+
+    it('passes through consumer tools without hidden flags', () => {
       const messageTools = [{ id: 'save', name: '保存' }];
       const params = createParams({
-        chatHelper: setAgentType('single'),
+        chatHelper: setInfo({ agentType: 'single' }),
         props: { messageTools } as ChatBotProps,
       });
       const { effectiveMessageTools, effectiveUpdateTools, effectiveUserMessageTools } = useChatbotState(params);
       expect(effectiveMessageTools.value).toEqual(messageTools);
-      expect(effectiveUpdateTools.value).toBeUndefined();
-      expect(effectiveUserMessageTools.value).toBeUndefined();
-    });
-
-    it('should not hide tools when agentType is absent', () => {
-      const params = createParams({ chatHelper: setAgentType(), props: {} as ChatBotProps });
-      const { effectiveMessageTools, effectiveUpdateTools, effectiveUserMessageTools } = useChatbotState(params);
-      expect(effectiveMessageTools.value).toBeUndefined();
       expect(effectiveUpdateTools.value).toBeUndefined();
       expect(effectiveUserMessageTools.value).toBeUndefined();
     });

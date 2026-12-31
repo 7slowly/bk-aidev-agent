@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -56,6 +57,11 @@ async def test_engine_profile(settings, platform, api_data, engine):
             assert builtin_plugin.PLUGIN_NAME in config["plugins"]["enabled"]
             assert urls[BUILTIN_NAME] not in profile
             assert config["mcp_servers"]["docs"]["url"] == urls["docs"]
+        elif engine == EngineType.PI:
+            config = json.loads(profile)
+            assert BUILTIN_NAME not in config["mcpServers"]
+            assert urls[BUILTIN_NAME] not in profile
+            assert config["mcpServers"]["docs"]["url"] == urls["docs"]
         else:
             assert all(url in profile for url in urls.values())
         assert "aidev-runtime.invalid" not in profile
@@ -178,14 +184,18 @@ async def test_dispatch_and_token_rotation(settings, monkeypatch, credential):
         if request.url.host == "gateway.example":
             return httpx.Response(200, text="done", request=request)
         body = json.loads(request.content)
-        path = "/bkaidev/scene/tool_proxy/tool_proxy/runtime/tools/"
+        path = {
+            "list": "/openapi/aidev/agents/v1/runtime/tools/",
+            "invoke": "/bkaidev/scene/tool_proxy/tool_proxy/runtime/tools/",
+        }[body["action"]]
+        assert request.method == "POST"
         assert request.url.path == path and not request.url.query
         assert body["version"] == settings.version and body["generation"] == 12 and body["call_id"]
         data = {
             "list": {"tools": [definition(credential=credential)]},
             "invoke": {"result": "done"},
         }[body["action"]]
-        return httpx.Response(200, json={"result": True, "data": data}, request=request)
+        return httpx.Response(200, json={"result": True, "code": "success", "data": data}, request=request)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     token = "initial"
@@ -206,6 +216,41 @@ async def test_dispatch_and_token_rotation(settings, monkeypatch, credential):
     else:
         body = json.loads(requests[1].content)
         assert body["action"] == "invoke" and body["arguments"] == args
+
+
+async def test_http_gateway_dispatch(settings, monkeypatch):
+    item = definition(name="apigw__job__lookup", credential="blueapps")
+    item["target"] = {"url": "http://gateway.example/query", "method": "GET", "allow_http": True}
+    runtime = ToolRuntime(BuiltinRoute(settings, 12), lambda: "test-token")
+    requests = []
+
+    async def listing(token, action, **kwargs):
+        assert action == "list"
+        return {"tools": [item]}
+
+    async def send(self, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(200, text="done", request=request)
+
+    monkeypatch.setattr(runtime, "_request", listing)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    (tool,) = await runtime.discover()
+    assert "target" not in tool
+    assert await runtime.call(tool["name"], {"query__ip": "demo"}) == "done"
+    assert str(requests[0].url) == "http://gateway.example/query?ip=demo"
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost/x", "http://127.0.0.1/x", "ftp://gateway.example/x", "http://user@gateway.example/x"]
+)
+def test_http_gateway_preserves_origin_policy(url):
+    with pytest.raises(PlatformError):
+        _direct_parameters({"method": "GET", "url": url, "allow_http": True}, {"properties": {}}, {})
+
+
+def test_unmarked_http_target_rejected():
+    with pytest.raises(PlatformError):
+        _direct_parameters({"method": "GET", "url": "http://gateway.example/x"}, {"properties": {}}, {})
 
 
 async def test_catalog_expiry_and_revocation(settings, monkeypatch):
@@ -304,8 +349,9 @@ async def test_gateway_outage_keeps_only_knowledge(settings, monkeypatch, status
     available = True
 
     async def send(self, request, **kwargs):
-        if request.url.path.endswith("/knowledgebase/query/"):
+        if request.url.path == "/openapi/aidev/resource/v1/knowledgebase/query/":
             return httpx.Response(200, request=request, json={"data": {"knowledge_content": ["found"]}})
+        assert request.url.path == "/openapi/aidev/agents/v1/runtime/tools/"
         assert json.loads(request.content)["action"] == "list"
         if available:
             return httpx.Response(200, request=request, json={"data": {"tools": [definition()]}})
@@ -427,6 +473,35 @@ def test_direct_path_policy(segment):
     )
     with pytest.raises(PlatformError):
         _direct_parameters({**target, "url": "https://localhost/admin"}, schema, {})
+
+
+@pytest.mark.parametrize("context", [{}, {"session_id": "hermes-session"}], ids=["legacy", "hermes"])
+def test_hermes_handler_uses_mcp_session(monkeypatch, context):
+    endpoint = "http://127.0.0.1:12345/" + "a" * 32
+    monkeypatch.setenv(builtin_plugin.ENDPOINT_ENV, endpoint)
+    name = "httpbin_random_uuid"
+    rpc = Mock(
+        side_effect=[
+            "mcp-session",
+            None,
+            {"tools": [definition(name), definition()]},
+            {"content": [{"type": "text", "text": "ok"}]},
+        ]
+    )
+    monkeypatch.setattr(builtin_plugin, "_rpc", rpc)
+    tools = {}
+    ctx = SimpleNamespace(register_tool=lambda **kw: tools.update({kw["name"]: kw}))
+    builtin_plugin.register(ctx)
+
+    rpc.reset_mock()
+    args = {"query__ip": "demo", "session_id": "tool-argument"}
+    assert tools[name]["handler"](args, **context) == "ok"
+    rpc.assert_called_once_with(
+        endpoint,
+        "tools/call",
+        {"name": name, "arguments": {"query__ip": "demo", "session_id": "tool-argument"}},
+        "mcp-session",
+    )
 
 
 async def test_hermes_plugin_uses_real_mcp_loopback(settings, monkeypatch):

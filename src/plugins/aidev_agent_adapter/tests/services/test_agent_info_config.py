@@ -1,7 +1,9 @@
 import base64
 import hashlib
+import io
 import json
 import os
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,10 +39,21 @@ def _setup_agent_dir(tmp_path: Path) -> Path:
     return agent_dir
 
 
-def _write_skill(volume: Path, code: str, version: str, content: str) -> None:
-    target = volume / "skills" / code / version
+def _write_skill(volume: Path, code: str, content: str, version: str = "") -> None:
+    target = volume / "skills" / code
     target.mkdir(parents=True, exist_ok=True)
     (target / "SKILL.md").write_text(content, encoding="utf-8")
+    if version:
+        marker_dir = volume / ".skill-versions"
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / code).write_text(f"{version}\n", encoding="utf-8")
+
+
+def _skill_zip(content: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("SKILL.md", content)
+    return buffer.getvalue()
 
 
 def _build_settings(tmp_path: Path, *, version: str = "draft", ephemeral_state: bool = True) -> Settings:
@@ -137,7 +150,18 @@ async def _fetch_bundle(tmp_path: Path, data: dict):
 async def test_agent_info_trace_credentials_stay_out_of_bundle(tmp_path, version, monkeypatch):
     monkeypatch.delenv("BKAI_AGENT_OTEL_EXPORTER_TYPE", raising=False)
     raw = base64.b64encode(
-        json.dumps({"otel_url": "https://collector.invalid:443", "otel_token": "private-trace-token"}).encode()
+        json.dumps(
+            {
+                "targets": [
+                    {"otel_url": "https://collector.invalid:443", "otel_token": "private-trace-token"},
+                    {
+                        "otel_url": "https://collector-2.invalid/v1/traces",
+                        "otel_token": "private-trace-token-2",
+                        "protocol": "http",
+                    },
+                ]
+            }
+        ).encode()
     ).decode()
     data = _agent_info(otel_info=raw)
 
@@ -146,15 +170,68 @@ async def test_agent_info_trace_credentials_stay_out_of_bundle(tmp_path, version
         return httpx.Response(200, json={"result": True, "data": data})
 
     client = PlatformClient(_build_settings(tmp_path, version=version), transport=httpx.MockTransport(handler))
+    assert client.trace_target is None
+    assert client.trace_targets == ()
     try:
         bundle = await client.fetch()
         assert "otel_info" not in bundle.model_dump()
         assert client.trace_target.protocol == "grpc"
+        assert len(client.trace_targets) == 2
         assert "private-trace-token" not in repr(client.trace_target)
+        assert "private-trace-token-2" not in repr(client.trace_targets)
         data["allowed_access"] = False
         with pytest.raises(PlatformError, match="not authorized"):
             await client.fetch()
         assert client.trace_target is None
+        assert client.trace_targets == ()
+    finally:
+        await client.close()
+
+
+async def test_preview_config_auth_failure_clears_previous_trace_targets(tmp_path, monkeypatch):
+    """同一客户端先获取多目标配置，随后切换至拒绝访问的 preview_config 时，必须同步清空单目标与多目标。"""
+    monkeypatch.delenv("BKAI_AGENT_OTEL_EXPORTER_TYPE", raising=False)
+    raw = base64.b64encode(
+        json.dumps(
+            {
+                "targets": [
+                    {"otel_url": "https://collector.invalid:443", "otel_token": "private-trace-token"},
+                    {
+                        "otel_url": "https://collector-2.invalid/v1/traces",
+                        "otel_token": "private-trace-token-2",
+                        "protocol": "http",
+                    },
+                ]
+            }
+        ).encode()
+    ).decode()
+    data = _agent_info(otel_info=raw)
+
+    def handler(_request):
+        return httpx.Response(200, json={"result": True, "data": data})
+
+    settings = _build_settings(tmp_path, version="draft")
+    client = PlatformClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        await client.fetch()
+        assert client.trace_target is not None
+        assert len(client.trace_targets) == 2
+
+        client.preview_config = {"allowed_access": False, "agent_code": settings.agent_app_code}
+        with pytest.raises(PlatformError, match="not authorized"):
+            await client.fetch()
+        assert client.trace_target is None
+        assert client.trace_targets == ()
+
+        # 恢复有效目标后，验证 preview agent_code 不匹配同样同步清空
+        client.preview_config = None
+        await client.fetch()
+        assert len(client.trace_targets) == 2
+        client.preview_config = {"allowed_access": True, "agent_code": "other-agent"}
+        with pytest.raises(PlatformError, match="identity mismatch"):
+            await client.fetch()
+        assert client.trace_target is None
+        assert client.trace_targets == ()
     finally:
         await client.close()
 
@@ -233,19 +310,18 @@ async def test_openapi_rejects_unsuccessful_envelope_on_http_200(tmp_path, resul
 
 
 @pytest.mark.parametrize(
-    ("version", "skill_version", "expected_marker"),
+    ("version", "agent_info_skill_version"),
     [
-        ("draft", "0.0.1", "SKILL-V1-CONTENT"),
-        ("1.0.0", "0.0.2", "SKILL-V2-CONTENT"),
+        ("draft", "0.0.1"),
+        ("1.0.0", "9.9.9"),
     ],
 )
-async def test_agent_info_sync_reads_exact_skill_version_without_download(
-    tmp_path, monkeypatch, version, skill_version, expected_marker
+async def test_agent_info_sync_reads_latest_volume_skill_ignoring_agent_info_version(
+    tmp_path, monkeypatch, version, agent_info_skill_version
 ):
     agent_dir = _setup_agent_dir(tmp_path)
     agent_volume = tmp_path / "storage" / "agent"
-    _write_skill(agent_volume, "abc_skill", "0.0.1", "# v1\nSKILL-V1-CONTENT\n")
-    _write_skill(agent_volume, "abc_skill", "0.0.2", "# v2\nSKILL-V2-CONTENT\n")
+    _write_skill(agent_volume, "abc_skill", "# latest\nSKILL-LATEST-CONTENT\n", version="0.0.5")
     monkeypatch.setattr(config_sync, "AGENT_VOLUME", agent_volume)
     monkeypatch.setattr(OpenClawSpec, "agent_dir", agent_dir)
 
@@ -260,7 +336,7 @@ async def test_agent_info_sync_reads_exact_skill_version_without_download(
             json={
                 "result": True,
                 "code": "success",
-                "data": _agent_info(prompt_text=f"PROMPT-{version}", skill_version=skill_version),
+                "data": _agent_info(prompt_text=f"PROMPT-{version}", skill_version=agent_info_skill_version),
             },
         )
 
@@ -277,7 +353,8 @@ async def test_agent_info_sync_reads_exact_skill_version_without_download(
     assert not (agent_dir / "AGENTS.md").exists()
     assert not (agent_dir / ".revisions").exists()
     assert (agent_dir / "SOUL.md").read_text(encoding="utf-8") == f"PROMPT-{version}"
-    assert expected_marker in (agent_dir / "skills" / "abc_skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert "SKILL-LATEST-CONTENT" in (agent_dir / "skills" / "abc_skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert snapshot.skill_versions[0][:2] == ("abc_skill", "0.0.5")
     rendered = json.loads((agent_dir / "openclaw.json").read_text(encoding="utf-8"))
     assert rendered["agents"]["defaults"]["workspace"] == str(agent_dir)
     assert rendered["agents"]["defaults"]["cwd"] == "/app/workspace"
@@ -289,12 +366,9 @@ async def test_agent_info_sync_reads_exact_skill_version_without_download(
 async def test_agent_info_sync_keeps_previous_generation_when_download_is_invalid(tmp_path, monkeypatch):
     agent_dir = _setup_agent_dir(tmp_path)
     agent_volume = tmp_path / "storage" / "agent"
-    _write_skill(agent_volume, "abc_skill", "0.0.1", "# v1\n")
-    _write_skill(agent_volume, "abc_skill", "0.0.2", "# v2\n")
+    _write_skill(agent_volume, "abc_skill", "# v1\n", version="0.0.1")
     monkeypatch.setattr(config_sync, "AGENT_VOLUME", agent_volume)
     monkeypatch.setattr(OpenClawSpec, "agent_dir", agent_dir)
-
-    skill_version = "0.0.1"
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -302,7 +376,7 @@ async def test_agent_info_sync_keeps_previous_generation_when_download_is_invali
             json={
                 "result": True,
                 "code": 0,
-                "data": _agent_info(prompt_text="hello", skill_version=skill_version, mcps=[]),
+                "data": _agent_info(prompt_text="hello", skill_version="0.0.1", mcps=[]),
             },
         )
 
@@ -311,7 +385,7 @@ async def test_agent_info_sync_keeps_previous_generation_when_download_is_invali
     try:
         synchronizer = ConfigSynchronizer(settings, client)
         original = await synchronizer.sync()
-        skill_version = "0.0.3"
+        (agent_volume / "skills" / "abc_skill" / "SKILL.md").unlink()
         with pytest.raises(PlatformError, match="Skill download identity mismatch"):
             await synchronizer.sync()
         assert json.loads((agent_dir / "manifest.json").read_text())["revision"] == original.revision
@@ -419,10 +493,11 @@ async def test_openclaw_run_routes_model_through_local_proxy_without_engine_cred
     monkeypatch.setattr(runner.sys, "platform", "linux")
     monkeypatch.setattr(runner.Path, "cwd", staticmethod(lambda: Path("/app/workspace")))
     monkeypatch.setattr(runner.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(runner, "configure_relay_otel", lambda: ())
+    monkeypatch.setattr(runner, "configure_relay_otel", lambda app_code: ())
 
     @asynccontextmanager
-    async def noop_receiver(_settings):
+    async def noop_receiver(_settings, *, suppress_tool_spans):
+        assert isinstance(suppress_tool_spans, bool)
         yield
 
     monkeypatch.setattr(runner, "engine_trace_receiver", noop_receiver)
@@ -499,7 +574,8 @@ async def test_agent_info_collection_prompt_uses_rendered_messages(tmp_path):
         "collection_id": 7,
         "collection_variables": [],
     }
-    bundle = await _fetch_bundle(tmp_path, _agent_info(prompt=prompt))
+    bundle = await _fetch_bundle(tmp_path, _agent_info(prompt=prompt, framework_system_prompt="目录 {session_dir}"))
+    assert bundle.framework_system_prompt == "目录 {session_dir}"
     assert bundle.prompt == "ROLE\n\nRULES"
 
 
@@ -627,7 +703,7 @@ async def test_first_openclaw_generation_creates_its_private_rollback_checkpoint
 
 async def test_hermes_renders_bound_volume_skill_into_fresh_snapshot(tmp_path, monkeypatch):
     volume = tmp_path / "volume"
-    _write_skill(volume, "abc_skill", "0.0.1", "pinned skill")
+    _write_skill(volume, "abc_skill", "latest skill")
     monkeypatch.setattr(config_sync, "AGENT_VOLUME", volume)
     settings = _build_settings(tmp_path)
     settings.engine = EngineType.HERMES
@@ -638,10 +714,12 @@ async def test_hermes_renders_bound_volume_skill_into_fresh_snapshot(tmp_path, m
         snapshot = await ConfigSynchronizer(settings, client).sync()
     finally:
         await client.close()
-    assert (snapshot.path / "skills" / "abc_skill" / "SKILL.md").read_text() == "pinned skill"
+    assert (snapshot.path / "skills" / "abc_skill" / "SKILL.md").read_text() == "latest skill"
 
 
-@pytest.mark.parametrize("mode", ["download", "visible_on_retry", "wrong_digest", "wrong_version", "denied", "symlink"])
+@pytest.mark.parametrize(
+    "mode", ["download", "visible_on_retry", "wrong_digest", "wrong_skill_code", "denied", "symlink"]
+)
 async def test_pv_skill_visibility_and_exact_fallback(tmp_path, monkeypatch, archive, mode):
     agent_dir = _setup_agent_dir(tmp_path)
     volume = tmp_path / "storage" / "agent"
@@ -657,7 +735,7 @@ async def test_pv_skill_visibility_and_exact_fallback(tmp_path, monkeypatch, arc
     if mode == "visible_on_retry":
 
         async def publish(_):
-            _write_skill(volume, "abc_skill", "0.0.1", "found")
+            _write_skill(volume, "abc_skill", "found", version="0.0.5")
 
         monkeypatch.setattr(config_sync.asyncio, "sleep", publish)
 
@@ -668,13 +746,17 @@ async def test_pv_skill_visibility_and_exact_fallback(tmp_path, monkeypatch, arc
             return httpx.Response(200, json={"data": _agent_info(mcps=[])})
         downloads.append(request.url.path)
         assert request.url.path == "/openapi/aidev/resource/v1/agents/skill/10/"
-        assert dict(request.url.params) == {"version": "0.0.1", "agent_version": "draft", "download": "true"}
+        assert dict(request.url.params) == {
+            "agent_version": "draft",
+            "download": "true",
+            "download_mode": "url",
+        }
         if mode == "denied":
             return httpx.Response(403)
         data = {
             "id": 10,
-            "version": "0.0.2" if mode == "wrong_version" else "0.0.1",
-            "skill_code": "abc_skill",
+            "version": "0.0.2",
+            "skill_code": "other_skill" if mode == "wrong_skill_code" else "abc_skill",
             "file_md5": "0" * 32 if mode == "wrong_digest" else hashlib.md5(archive, usedforsecurity=False).hexdigest(),
             "archive_base64": base64.b64encode(archive).decode(),
         }
@@ -686,7 +768,7 @@ async def test_pv_skill_visibility_and_exact_fallback(tmp_path, monkeypatch, arc
         sync = ConfigSynchronizer(profile, client)
         if mode in {"download", "visible_on_retry"}:
             snapshot = await sync.sync()
-            assert snapshot.skill_versions[0][:2] == ("abc_skill", "0.0.1")
+            assert snapshot.skill_versions[0][:2] == ("abc_skill", "0.0.5" if mode == "visible_on_retry" else "0.0.2")
             assert (
                 (agent_dir / "skills/abc_skill/SKILL.md")
                 .read_text()
@@ -701,7 +783,7 @@ async def test_pv_skill_visibility_and_exact_fallback(tmp_path, monkeypatch, arc
         spans = {item.name: item for item in memory.get_finished_spans()}
         item = spans["adapter.skill.visibility"]
         assert item.attributes["aidev.skill.code"] == "abc_skill"
-        assert item.attributes["aidev.skill.version"] == "0.0.1"
+        assert "aidev.skill.version" not in item.attributes
         if mode == "visible_on_retry":
             assert item.attributes["aidev.skill.checks"] == 2
             assert item.attributes["aidev.skill.visible"]
@@ -773,5 +855,223 @@ async def test_pi_routes_generation_options_from_snapshot_without_persisting(tmp
         for name in ("manifest.json", "models.json", "settings.json"):
             content = (snapshot.path / name).read_text()
             assert all(key not in content for key in ("temperature", "max_tokens", "backup"))
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("bad_archive", [None, "", "not-valid-base64!"])
+async def test_download_bound_skill_rejects_missing_or_invalid_archive(tmp_path, bad_archive):
+    def handler(_request):
+        data = {
+            "id": 10,
+            "skill_code": "abc_skill",
+            "version": "0.0.1",
+            "file_md5": "0" * 32,
+            "archive_base64": bad_archive,
+        }
+        return httpx.Response(200, json={"data": data})
+
+    client = PlatformClient(_build_settings(tmp_path), transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(PlatformError, match="archive"):
+            await client.download_bound_skill(
+                {"id": 10, "skill_code": "abc_skill", "version": "0.0.1"}, trace.INVALID_SPAN
+            )
+    finally:
+        await client.close()
+
+
+async def test_download_bound_skill_and_bytes_allow_over_32mib(tmp_path):
+    payload = b"x" * (33 * 1024 * 1024)
+    digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    encoded = base64.b64encode(payload).decode("ascii")
+
+    def handler(request):
+        if request.url.path.endswith("/archive.zip"):
+            return httpx.Response(200, content=payload)
+        data = {
+            "id": 10,
+            "skill_code": "abc_skill",
+            "version": "0.0.1",
+            "file_md5": digest,
+            "archive_base64": encoded,
+        }
+        return httpx.Response(200, json={"data": data})
+
+    settings = _build_settings(tmp_path).model_copy(update={"max_download_bytes": 1024})
+    client = PlatformClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        bound = await client.download_bound_skill(
+            {"id": 10, "skill_code": "abc_skill", "version": "0.0.1"}, trace.INVALID_SPAN
+        )
+        direct = await client.api.download_bytes("https://aidev.example/archive.zip")
+        assert len(bound) == len(payload) and len(direct) == len(payload)
+        with pytest.raises(PlatformError, match="origin is not allowed"):
+            await client.api.download_bytes("https://evil.example/archive.zip")
+    finally:
+        await client.close()
+
+
+async def test_download_bound_skill_prefers_temporary_download_url_without_leaking_auth(tmp_path):
+    payload = b"skill-zip-bytes"
+    digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.host == "bkrepo.example":
+            assert "x-bkapi-authorization" not in {k.lower() for k in request.headers}
+            return httpx.Response(200, content=payload)
+        assert request.url.params.get("download") == "true"
+        assert request.url.params.get("download_mode") == "url"
+        assert "version" not in request.url.params
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "id": 10,
+                    "skill_code": "abc_skill",
+                    "version": "0.0.5",
+                    "file_md5": digest,
+                    "download_url": "https://bkrepo.example/generic/temporary/download/abc.zip?token=t1",
+                }
+            },
+        )
+
+    client = PlatformClient(_build_settings(tmp_path), transport=httpx.MockTransport(handler))
+    try:
+        skill_meta = {"id": 10, "skill_code": "abc_skill", "version": ""}
+        content = await client.download_bound_skill(skill_meta, trace.INVALID_SPAN)
+        assert content == payload
+        assert skill_meta["version"] == "0.0.5"
+        assert len(seen) == 2
+    finally:
+        await client.close()
+
+
+async def test_agent_info_sync_downloads_latest_skill_ignoring_legacy_versioned_pv_dir(tmp_path, monkeypatch):
+    agent_dir = _setup_agent_dir(tmp_path)
+    agent_volume = tmp_path / "storage" / "agent"
+    # 模拟旧 PV 仅有版本化子目录 skills/abc_skill/0.0.1/SKILL.md，无平铺最新目录
+    legacy_dir = agent_volume / "skills" / "abc_skill" / "0.0.1"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("# stale v1\n", encoding="utf-8")
+    monkeypatch.setattr(config_sync, "AGENT_VOLUME", agent_volume)
+    monkeypatch.setattr(OpenClawSpec, "agent_dir", agent_dir)
+    archive = _skill_zip("# latest skill\n")
+    digest = hashlib.md5(archive, usedforsecurity=False).hexdigest()
+    skill_requests: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/openapi/aidev/agents/v1/agents/demo_app/":
+            data = _agent_info(prompt_text="latest-prompt", skill_version="0.0.1", mcps=[])
+            return httpx.Response(200, json={"result": True, "code": "success", "data": data})
+        if request.url.host == "bkrepo.example":
+            return httpx.Response(200, content=archive)
+        skill_requests.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={
+                "result": True,
+                "code": "success",
+                "data": {
+                    "id": 10,
+                    "skill_code": "abc_skill",
+                    "version": "0.0.9",
+                    "file_md5": digest,
+                    "download_url": "https://bkrepo.example/generic/temporary/download/latest.zip?token=t3",
+                },
+            },
+        )
+
+    settings = _build_settings(tmp_path)
+    client = PlatformClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        snapshot = await ConfigSynchronizer(settings, client).sync()
+    finally:
+        await client.close()
+
+    assert skill_requests == [{"agent_version": "draft", "download": "true", "download_mode": "url"}]
+    assert (agent_dir / "skills" / "abc_skill" / "SKILL.md").read_text(encoding="utf-8") == "# latest skill\n"
+    assert [(code, ver) for code, ver, _ in snapshot.skill_versions] == [("abc_skill", "0.0.9")]
+
+
+async def test_explicit_skill_version_pin_is_enforced_during_sync(tmp_path, monkeypatch):
+    agent_dir = _setup_agent_dir(tmp_path)
+    agent_volume = tmp_path / "storage" / "agent"
+    # PV 中存放的是最新版 0.0.5，显式 pin 0.0.2 时应跳过 PV 并按 0.0.2 下载
+    _write_skill(agent_volume, "abc_skill", "# v5 on pv\n", version="0.0.5")
+    monkeypatch.setattr(config_sync, "AGENT_VOLUME", agent_volume)
+    monkeypatch.setattr(OpenClawSpec, "agent_dir", agent_dir)
+    archive = _skill_zip("# pinned v2\n")
+    digest = hashlib.md5(archive, usedforsecurity=False).hexdigest()
+    skill_requests: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/openapi/aidev/agents/v1/agents/demo_app/":
+            return httpx.Response(200, json={"result": True, "code": "success", "data": _agent_info(mcps=[])})
+        if request.url.host == "bkrepo.example":
+            return httpx.Response(200, content=archive)
+        skill_requests.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={
+                "result": True,
+                "code": "success",
+                "data": {
+                    "id": 10,
+                    "skill_code": "abc_skill",
+                    "version": "0.0.2",
+                    "file_md5": digest,
+                    "download_url": "https://bkrepo.example/generic/temporary/download/v2.zip?token=t2",
+                },
+            },
+        )
+
+    settings = _build_settings(tmp_path).model_copy(update={"skill_versions": {10: "0.0.2"}})
+    client = PlatformClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        snapshot = await ConfigSynchronizer(settings, client).sync()
+    finally:
+        await client.close()
+
+    assert skill_requests == [
+        {"agent_version": "draft", "download": "true", "download_mode": "url", "version": "0.0.2"}
+    ]
+    assert (agent_dir / "skills" / "abc_skill" / "SKILL.md").read_text(encoding="utf-8") == "# pinned v2\n"
+    assert [(code, ver) for code, ver, _ in snapshot.skill_versions] == [("abc_skill", "0.0.2")]
+
+
+@pytest.mark.parametrize(
+    ("bad_url", "download_origins", "match"),
+    [
+        ("http://bkrepo.example/skill.zip", [], "HTTPS URL"),
+        ("https://127.0.0.1/skill.zip", [], "loopback or link-local"),
+        ("https://user:pass@bkrepo.example/skill.zip", [], "embedded credentials"),
+        ("https://other.example/skill.zip", ["https://bkrepo.example"], "origin is not allowed"),
+    ],
+)
+async def test_download_bound_skill_rejects_unsafe_temporary_download_url(tmp_path, bad_url, download_origins, match):
+    def handler(_request):
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "id": 10,
+                    "skill_code": "abc_skill",
+                    "version": "0.0.1",
+                    "file_md5": "0" * 32,
+                    "download_url": bad_url,
+                }
+            },
+        )
+
+    settings = _build_settings(tmp_path).model_copy(update={"download_origins": download_origins})
+    client = PlatformClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(PlatformError, match=match):
+            await client.download_bound_skill(
+                {"id": 10, "skill_code": "abc_skill", "version": "0.0.1"}, trace.INVALID_SPAN
+            )
     finally:
         await client.close()

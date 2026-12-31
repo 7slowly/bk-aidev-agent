@@ -19,38 +19,39 @@ from ..packages.isolation import engine_identity
 
 _MAX_PACKET = 4096
 _DRAIN_BUDGET = 64
-_MAX_TRACED_ATTEMPTS = 256
 AFFINITY_SCOPE = re.compile(r"gwk_[0-9a-f]{24}")
 
 
 class HermesModelSpans:
+    """Tracks the current Hermes turn time window for model_proxy affinity correlation."""
+
     def __init__(self, parent: context.Context):
         self._parent = parent
         self._started = time.time_ns()
-        self._attempts: set[str] = set()
+
+        self._dispatch_ns: int | None = None
+
+    def prompt_dispatched(self) -> None:
+        self._dispatch_ns = time.time_ns()
+
+    def before_request(self, start_ns: int) -> None:
+        # Only a native pre_api_request timestamp closes this interval. A missing
+        # hook must not turn generation or cancellation into preparation time.
+        dispatched = self._dispatch_ns
+        if dispatched is None or start_ns < dispatched or not self.is_current(start_ns):
+            return
+        self._dispatch_ns = None
+        span = trace.get_tracer(__name__).start_span(
+            "hermes.acp.prompt_to_first_api_request", context=self._parent, start_time=dispatched
+        )
+        span.end(end_time=start_ns)
 
     def is_current(self, start_ns: int) -> bool:
         return self._started <= start_ns <= time.time_ns()
 
     def observe(self, attempt: str, start_ns: int, end_ns: int, failed: bool) -> None:
-        if attempt in self._attempts or len(self._attempts) >= _MAX_TRACED_ATTEMPTS:
-            return
-        # Prevent late traffic from a prior run of the same ACP session from attaching to this run.
-        if not self.is_current(start_ns) or not start_ns <= end_ns <= time.time_ns():
-            return
-        self._attempts.add(attempt)
-        span = trace.get_tracer(__name__).start_span(
-            "hermes.model.call",
-            context=self._parent,
-            kind=trace.SpanKind.CLIENT,
-            start_time=start_ns,
-            attributes={"aidev.engine": "hermes"},
-        )
-        try:
-            if failed:
-                span.set_status(trace.StatusCode.ERROR)
-        finally:
-            span.end(end_time=end_ns)
+        # Model spans are emitted canonically as chat_model.generate by model_proxy; ignore legacy attempt reports.
+        del attempt, start_ns, end_ns, failed
 
 
 class HermesModelReceiver:
@@ -59,7 +60,7 @@ class HermesModelReceiver:
         sock: socket.socket,
         pathname: Path,
         notify: Callable[[str, str, int, int, bool], None],
-        associate: Callable[[str, str, int], None],
+        associate: Callable[[str, str | None, int], None],
     ):
         self._socket = sock
         self.pathname = pathname
@@ -85,8 +86,7 @@ class HermesModelReceiver:
                 if (
                     isinstance(session, str)
                     and 0 < len(session) <= 256
-                    and isinstance(affinity, str)
-                    and AFFINITY_SCOPE.fullmatch(affinity)
+                    and (affinity is None or (isinstance(affinity, str) and AFFINITY_SCOPE.fullmatch(affinity)))
                     and type(start_ns) is int
                 ):
                     self._associate(session, affinity, start_ns)
@@ -128,7 +128,7 @@ def _observer_directory():
 @contextmanager
 def hermes_model_receiver(
     notify: Callable[[str, str, int, int, bool], None],
-    associate: Callable[[str, str, int], None],
+    associate: Callable[[str, str | None, int], None],
 ) -> Iterator[HermesModelReceiver]:
     loop = asyncio.get_running_loop()
     # A private random directory plus a short Unix-socket path even when the Agent root is deeply nested.

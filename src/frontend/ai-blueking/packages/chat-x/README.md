@@ -132,6 +132,16 @@ yarn add @blueking/chat-x
 </style>
 ````
 
+### 迁移功能开关
+
+`ChatContainer` 的常驻功能统一放入 `features`。例如 `:features="{ fileUpload: true, messageDelete: { user: false }, messageShare: false }"`。独立使用 `ChatInput` 或 `MessageContainer` 时传对应子集。
+
+**升级提醒**　原布尔属性和 `IToolBtn.hidden` 已移除。请在升级前检查删除、编辑与分享等入口，参见[完整迁移表](./wikis/components/setup/chat-container.md#features-migration)。可在接入项目中执行只读检查。
+
+```sh
+node node_modules/@blueking/chat-x/scripts/check-features-migration.mjs src
+```
+
 ### 方式二：自定义组合（进阶）
 
 如需完全控制布局，可单独使用 `MessageContainer` + `ChatInput` + `useMessageGroup`。
@@ -197,7 +207,7 @@ yarn add @blueking/chat-x
 
 ## AG-UI 协议
 
-`@blueking/chat-x` 的消息类型系统基于 [AG-UI（Agent@blueking/chat-x@0.0.10-User Interaction Protocol）](https://docs.ag-ui.com/) 协议规范构建。AG-UI 是一个开放的、轻量级的、基于事件的协议，标准化了 AI Agent 后端与用户前端之间的实时双向通信。
+`@blueking/chat-x` 的消息类型系统基于 [AG-UI（Agent-User Interaction Protocol）](https://docs.ag-ui.com/) 协议规范构建。AG-UI 是一个开放的、轻量级的、基于事件的协议，标准化了 AI Agent 后端与用户前端之间的实时双向通信。
 
 ### 协议栈定位
 

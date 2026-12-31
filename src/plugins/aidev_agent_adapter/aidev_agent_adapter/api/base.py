@@ -12,7 +12,13 @@ import httpx
 from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from ..exceptions import PlatformAPIError, PlatformError, PlatformTransportError
+from ..exceptions import (
+    PlatformAPIError,
+    PlatformError,
+    PlatformResponseFormatError,
+    PlatformTransportError,
+    sanitize_request_id,
+)
 from ..protocols.models import Settings
 
 _PROPAGATOR = TraceContextTextMapPropagator()
@@ -177,6 +183,7 @@ class AsyncBaseClient:
             trust_env=False,
         )
         self.allowed_origins = {origin(settings.endpoint), *(origin(url) for url in settings.download_origins)}
+        self.last_response_meta: tuple[int | None, str | None] = (None, None)
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -198,31 +205,68 @@ class AsyncBaseClient:
         url = self.settings.endpoint.rstrip("/") + path
         headers: dict[str, str] = {}
         _PROPAGATOR.inject(headers)
+        self.last_response_meta = (None, None)
         try:
             payload_args = {"json": params} if operation.method == "POST" else {"params": params}
             response = await self.client.request(operation.method, url, headers=headers, **payload_args)
+            request_id = sanitize_request_id(
+                response.headers.get("X-Bkapi-Request-Id") or response.headers.get("X-Request-Id")
+            )
+            self.last_response_meta = (response.status_code, request_id)
             if span is not None:
-                span.set_attributes(
-                    {"http.request.method": operation.method, "http.response.status_code": response.status_code}
-                )
+                attrs: dict[str, str | int] = {
+                    "http.request.method": operation.method,
+                    "http.response.status_code": response.status_code,
+                }
+                if request_id:
+                    attrs["bk.apigw.request_id"] = request_id
+                span.set_attributes(attrs)
             response.raise_for_status()
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError:
+                raise PlatformResponseFormatError(
+                    "AIDev API returned invalid envelope",
+                    status_code=response.status_code,
+                    request_id=request_id,
+                ) from None
             if not isinstance(payload, dict):
-                raise PlatformError("AIDev API returned invalid envelope")
+                raise PlatformResponseFormatError(
+                    "AIDev API returned invalid envelope",
+                    status_code=response.status_code,
+                    request_id=request_id,
+                )
             if payload.get("result") is False or payload.get("code", 0) not in (0, "0", "success"):
-                raise PlatformAPIError("AIDev API rejected the request", payload)
+                raise PlatformAPIError(
+                    "AIDev API rejected the request",
+                    payload,
+                    status_code=response.status_code,
+                    request_id=request_id,
+                )
             data = payload.get("data")
             if not isinstance(data, dict):
-                raise PlatformError("AIDev API returned invalid data")
+                raise PlatformResponseFormatError(
+                    "AIDev API returned invalid data",
+                    status_code=response.status_code,
+                    request_id=request_id,
+                )
             return data
         except httpx.HTTPStatusError as exc:
             try:
                 payload = exc.response.json()
             except ValueError:
                 payload = None
+            request_id = sanitize_request_id(
+                exc.response.headers.get("X-Bkapi-Request-Id") or exc.response.headers.get("X-Request-Id")
+            )
             raise PlatformAPIError(
-                f"AIDev request failed: HTTP {exc.response.status_code}", payload, status_code=exc.response.status_code
+                f"AIDev request failed: HTTP {exc.response.status_code}",
+                payload,
+                status_code=exc.response.status_code,
+                request_id=request_id,
             ) from None
+        except httpx.TimeoutException:
+            raise PlatformTransportError("AIDev request failed", is_timeout=True) from None
         except httpx.TransportError:
             raise PlatformTransportError("AIDev request failed") from None
         except (httpx.HTTPError, ValueError):
@@ -231,17 +275,25 @@ class AsyncBaseClient:
     async def get(self, path: str, params: dict) -> dict:
         return await self.get_openapi("resource/v1/" + path.lstrip("/"), params)
 
-    async def download_bytes(self, url: str) -> bytes:
-        if origin(url) not in self.allowed_origins:
-            raise PlatformError("Skill download origin is not allowed")
+    async def _stream_download_bytes(self, url: str) -> bytes:
         chunks = bytearray()
         try:
             async with self.download_client.stream("GET", url) as response:
                 response.raise_for_status()  # redirects are rejected, never followed
                 async for chunk in response.aiter_bytes():
                     chunks.extend(chunk)
-                    if len(chunks) > self.settings.max_download_bytes:
-                        raise PlatformError("Skill download exceeds size limit")
         except httpx.HTTPError:
             raise PlatformError("Skill download failed") from None
         return bytes(chunks)
+
+    async def download_bytes(self, url: str) -> bytes:
+        if origin(url) not in self.allowed_origins:
+            raise PlatformError("Skill download origin is not allowed")
+        return await self._stream_download_bytes(url)
+
+    async def download_temporary_bytes(self, url: str) -> bytes:
+        """从平台已鉴权接口签发的临时 HTTPS 下载地址拉取字节流，拒绝回环/链路本地与非白名单源。"""
+        target_origin = origin(url, allow_http=False, allow_local=False)
+        if self.settings.download_origins and target_origin not in self.allowed_origins:
+            raise PlatformError("Skill download origin is not allowed")
+        return await self._stream_download_bytes(url)

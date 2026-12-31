@@ -100,22 +100,33 @@ def test_configure_gateway_disables_runtime_hot_reload_and_hardens_defaults():
     }
     assert DEFAULT_MAX_CONCURRENT_TURNS == 10
     assert "logging" not in settings.native_config
+    assert settings.native_config["models"]["catalogRefresh"] == {"enabled": False}
+    assert settings.native_config["update"] == {"checkOnStart": False}
+    assert "telemetry" not in settings.native_config
     assert settings.engine_env == {
         "OPENCLAW_SKIP_CHANNELS": "1",
         "OPENCLAW_SKIP_CRON": "1",
         "OPENCLAW_DISABLE_BONJOUR": "1",
         "OPENCLAW_NO_AUTO_UPDATE": "1",
         "OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "1",
+        "DO_NOT_TRACK": "1",
+        "CLAWHUB_DISABLE_TELEMETRY": "1",
     }
 
 
 def test_configure_gateway_preserves_explicit_optional_overrides():
     settings = SimpleNamespace(
         prompt_timeout=450,
-        engine_env={"OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "0"},
+        engine_env={
+            "OPENCLAW_SKIP_BROWSER_CONTROL_SERVER": "0",
+            "DO_NOT_TRACK": "0",
+            "CLAWHUB_DISABLE_TELEMETRY": "0",
+        },
         native_config={
             "agents": {"defaults": {"maxConcurrent": 6, "timeoutSeconds": 600, "skipBootstrap": False}},
             "logging": {"redactSensitive": "all", "level": "info"},
+            "models": {"catalogRefresh": {"enabled": True, "interval": 60}, "mode": "merge"},
+            "update": {"checkOnStart": True, "channel": "stable"},
         },
     )
     configure_gateway(settings)
@@ -124,9 +135,31 @@ def test_configure_gateway_preserves_explicit_optional_overrides():
         "maxConcurrent": 6,
         "timeoutSeconds": 600,
     }
+    assert settings.native_config["models"] == {"catalogRefresh": {"enabled": True, "interval": 60}, "mode": "merge"}
     assert settings.native_config["logging"] == {"level": "info"}
+    assert settings.native_config["update"] == {"checkOnStart": True, "channel": "stable"}
     assert settings.engine_env["OPENCLAW_SKIP_BROWSER_CONTROL_SERVER"] == "0"
+    assert settings.engine_env["DO_NOT_TRACK"] == "0"
+    assert settings.engine_env["CLAWHUB_DISABLE_TELEMETRY"] == "0"
     assert settings.engine_env["OPENCLAW_SKIP_CHANNELS"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("raw_update", "expected_update"),
+    [
+        ({"channel": "beta"}, {"channel": "beta", "checkOnStart": False}),
+        ("invalid", "invalid"),
+        (None, None),
+    ],
+)
+def test_configure_gateway_handles_partial_and_malformed_update(raw_update, expected_update):
+    settings = SimpleNamespace(
+        prompt_timeout=300,
+        engine_env={},
+        native_config={"update": raw_update},
+    )
+    configure_gateway(settings)
+    assert settings.native_config["update"] == expected_update
 
 
 def _fake_subprocess_sequence(monkeypatch, responses: list[tuple[int, bytes]]):
@@ -188,3 +221,20 @@ async def test_recover_stale_gateway_lock_rejects_invalid_or_failed_recovery(mon
     _fake_subprocess_sequence(monkeypatch, responses)
     with pytest.raises(RuntimeError):
         await recover_stale_gateway_lock("/usr/local/bin/openclaw", {"OPENCLAW_STATE_DIR": "/s"})
+
+
+@pytest.mark.parametrize(
+    ("models", "expected"),
+    [
+        (
+            {"mode": "merge", "catalogRefresh": {"interval": 60}},
+            {"mode": "merge", "catalogRefresh": {"interval": 60, "enabled": False}},
+        ),
+        ({"catalogRefresh": None}, {"catalogRefresh": None}),
+        (["invalid"], ["invalid"]),
+    ],
+)
+def test_catalog_refresh_partial_and_malformed(models, expected):
+    settings = SimpleNamespace(prompt_timeout=300, engine_env={}, native_config={"models": models})
+    configure_gateway(settings)
+    assert settings.native_config["models"] == expected

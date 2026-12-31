@@ -33,8 +33,8 @@ from ..telemetry.startup import startup_span
 tracer = trace.get_tracer(__name__)
 AGENT_VOLUME = Path("/app/.storage/agent")
 _ENGINE_RUNTIME_SUBDIRS = all_runtime_subdirs()
-_SKILL_VERSION = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _READ_CHUNK_SIZE = 65536
+MAX_SKILL_UNPACK_BYTES = 40 * 1024 * 1024 * 10  # 400 MiB，与平台 MAX_ZIP_SIZE * MAX_ZIP_UNCOMPRESSED_RATIO 对齐
 _SECRET_HEADER_NAMES = frozenset({"x-bkapi-authorization", "authorization", "x-api-key", "x-agent-access-token"})
 
 
@@ -72,7 +72,7 @@ def _read_bounded_entry(archive: zipfile.ZipFile, item: zipfile.ZipInfo, remaini
     return bytes(buf)
 
 
-def unpack_skill(data: bytes, destination: Path, limit: int) -> None:
+def unpack_skill(data: bytes, destination: Path, limit: int = MAX_SKILL_UNPACK_BYTES) -> None:
     """只支持平台 ZIP 包；拒绝链接、路径穿越、重复项与展开炸弹（按实际解压字节限额）。"""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         files = [item for item in archive.infolist() if not item.is_dir()]
@@ -130,9 +130,19 @@ class Snapshot:
     mcp_routes: dict = field(default_factory=dict, repr=False, compare=False)
     skill_versions: tuple[tuple[str, str, str], ...] = field(default=(), repr=False)
     # 仅在内存中随快照换代和回滚，不从引擎可写的运行目录读取预期值。
+    framework_system_prompt: str | None = field(default=None, repr=False)
     expected_prompt: str | None = field(default=None, repr=False, compare=False)
     fallback_model: str | None = None
+    support_vision: bool = False
+    fallback_vision_model: str | None = None
     generation_options: GenerationOptions = field(default_factory=GenerationOptions)
+    agent_id: str | None = None
+    agent_name: str | None = None
+    agent_type: str | None = None
+    service_catalogue: str | None = None
+    updated_by: str | None = None
+    agent_description: str | None = None
+    mcp_tool_bindings: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def workspace(self) -> Path:
@@ -232,37 +242,45 @@ class ConfigSynchronizer:
                 return self._publish(bundle, packages, shared, volume_skills)
 
     async def _resolve_volume_skills(self, skills: list[dict[str, Any]], scratch: Path) -> list[tuple[dict, Path, str]]:
-        """优先读取只读卷。缺失时在私有暂存目录恢复同一版本，全部就绪后再发布。"""
+        """优先读取只读卷中的最新版本目录（skills/<skill_code>/）；不可见时直接从下载接口安装最新版本。"""
         skills_root = AGENT_VOLUME / "skills"
         seen: set[str] = set()
         resolved: list[tuple[dict, Path, str]] = []
         for skill in skills:
             code = skill.get("skill_code", "")
-            version = skill.get("version", "")
+            pinned_version = (skill.get("version") or "").strip() if isinstance(skill.get("version"), str) else ""
             if not NAME.fullmatch(code) or code in seen:
                 raise PlatformError("invalid or duplicate Skill code")
-            if not _SKILL_VERSION.fullmatch(version) or version in {".", ".."}:
-                raise PlatformError(f"invalid Skill version for {code}")
             seen.add(code)
-            skill_dir = skills_root / code / version
-            attrs = {"aidev.skill.code": code, "aidev.skill.version": version}
+            attrs = {"aidev.skill.code": code}
             with startup_span(tracer, "adapter.skill.visibility", attributes=attrs) as span:
+                visible = False
+                skill_dir = skills_root / code
+                volume_version = ""
                 for attempt, delay in enumerate((0, 0.1, 0.3), start=1):
                     if delay:
                         await asyncio.sleep(delay)
                     span.set_attribute("aidev.skill.checks", attempt)
                     if self._skill_visible(skill_dir):
-                        span.set_attributes({"aidev.skill.visible": True, "aidev.skill.source": "volume"})
-                        break
+                        volume_version = self._volume_skill_version(code)
+                        if not pinned_version or volume_version == pinned_version:
+                            span.set_attributes({"aidev.skill.visible": True, "aidev.skill.source": "volume"})
+                            visible = True
+                            break
+                if visible:
+                    skill["version"] = pinned_version or volume_version
+                    staged_dir = scratch / code
+                    self._copy_published_resource(skill_dir, staged_dir)
+                    skill_dir = staged_dir
                 else:
                     span.set_attributes({"aidev.skill.visible": False, "aidev.skill.source": "download"})
                     skill_dir = scratch / code
                     with startup_span(
                         tracer, "adapter.skill.download", kind=trace.SpanKind.CLIENT, attributes=attrs
                     ) as download:
-                        async with asyncio.timeout(10):
+                        async with asyncio.timeout(60):
                             content = await self.platform.download_bound_skill(skill, download)
-                        unpack_skill(content, skill_dir, self.settings.max_download_bytes)
+                        unpack_skill(content, skill_dir, MAX_SKILL_UNPACK_BYTES)
             digest = hashlib.sha256()
             for entry in sorted(skill_dir.rglob("*")):
                 if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
@@ -280,9 +298,20 @@ class ConfigSynchronizer:
         return resolved
 
     @staticmethod
+    def _volume_skill_version(code: str) -> str:
+        versions_root = AGENT_VOLUME / ".skill-versions"
+        marker = versions_root / code
+        if versions_root.is_symlink() or marker.is_symlink():
+            raise PlatformError("unexpected symlink in agent volume skills")
+        try:
+            return marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+        except OSError:
+            return ""
+
+    @staticmethod
     def _skill_visible(directory: Path) -> bool:
         manifest = directory / "SKILL.md"
-        for path in (AGENT_VOLUME, directory.parent.parent, directory.parent, directory, manifest):
+        for path in (AGENT_VOLUME, directory.parent, directory, manifest):
             if path.is_symlink():
                 raise PlatformError("unexpected symlink in agent volume skills")
         try:
@@ -341,6 +370,7 @@ class ConfigSynchronizer:
             "version": bundle.version,
             "tenant": self.settings.tenant_id,
             "engine": self.settings.engine,
+            "framework_system_prompt": bundle.framework_system_prompt,
             "prompt": bundle.prompt,
             "mcp": _sanitize_mcp_for_revision(bundle.mcp_servers, secret_token),
             "native": self.settings.native_config,
@@ -366,6 +396,10 @@ class ConfigSynchronizer:
             identity["generation_options"] = options
         if bundle.fallback_model:
             identity["fallback_model"] = bundle.fallback_model
+        if bundle.support_vision:
+            identity["support_vision"] = True
+        if bundle.fallback_vision_model:
+            identity["fallback_vision_model"] = bundle.fallback_vision_model
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _publish(
@@ -396,7 +430,7 @@ class ConfigSynchronizer:
                 routes = {
                     name: server
                     for name, server in bundle.mcp_servers.items()
-                    if server.get("headers") or server.get("selected_tools") is not None
+                    if self.driver.requires_mcp_proxy(server)
                 }
             if bundle.runtime_generation is not None:
                 routes[BUILTIN_NAME] = BuiltinRoute(
@@ -407,6 +441,14 @@ class ConfigSynchronizer:
                     knowledge_summary=bundle.knowledge_summary,
                     has_tools=bundle.runtime_tools,
                 )
+            mcp_tool_bindings = {
+                name: {
+                    "transport": server.get("transport") or "unknown",
+                    "selected_tools": list(server["selected_tools"]),
+                }
+                for name, server in bundle.mcp_servers.items()
+                if isinstance(server, dict) and isinstance(server.get("selected_tools"), list)
+            }
             expected_prompt = (bundle.prompt or "").strip() or None
             if self.direct_layout:
                 self._install_agent_files(stage)
@@ -417,9 +459,19 @@ class ConfigSynchronizer:
                     final / self.spec.mounted_config_name if self.mounted_layout else None,
                     bundle.model_code,
                     routes,
+                    framework_system_prompt=bundle.framework_system_prompt,
                     expected_prompt=expected_prompt,
                     fallback_model=bundle.fallback_model,
+                    support_vision=bundle.support_vision,
+                    fallback_vision_model=bundle.fallback_vision_model,
                     generation_options=bundle.generation_options,
+                    agent_id=bundle.agent_id,
+                    agent_name=bundle.agent_name,
+                    agent_type=bundle.agent_type,
+                    service_catalogue=bundle.service_catalogue,
+                    updated_by=bundle.updated_by,
+                    agent_description=bundle.agent_description,
+                    mcp_tool_bindings=mcp_tool_bindings,
                     skill_versions=tuple(
                         sorted(
                             (skill["skill_code"], skill["version"], digest) for skill, _, digest in volume_skills or []
@@ -441,9 +493,19 @@ class ConfigSynchronizer:
                 engine_config,
                 bundle.model_code,
                 routes,
+                framework_system_prompt=bundle.framework_system_prompt,
                 expected_prompt=expected_prompt,
                 fallback_model=bundle.fallback_model,
+                support_vision=bundle.support_vision,
+                fallback_vision_model=bundle.fallback_vision_model,
                 generation_options=bundle.generation_options,
+                agent_id=bundle.agent_id,
+                agent_name=bundle.agent_name,
+                agent_type=bundle.agent_type,
+                service_catalogue=bundle.service_catalogue,
+                updated_by=bundle.updated_by,
+                agent_description=bundle.agent_description,
+                mcp_tool_bindings=mcp_tool_bindings,
             )
         finally:
             if stage.exists():
@@ -624,7 +686,7 @@ class ConfigSynchronizer:
             name = skill.get("skill_code", "")
             if not NAME.fullmatch(name) or (skills_dir / name).exists():
                 raise PlatformError("invalid or duplicate Skill code")
-            unpack_skill(data, skills_dir / name, self.settings.max_download_bytes)
+            unpack_skill(data, skills_dir / name, MAX_SKILL_UNPACK_BYTES)
         definitions = dict(bundle.mcp_servers)
         if bundle.runtime_generation is not None:
             if BUILTIN_NAME in definitions:

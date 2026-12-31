@@ -1,6 +1,7 @@
 """沙箱回环上的Streamable HTTP MCP，仅提供工具能力。"""
 
 import json
+import logging
 import secrets
 from collections import OrderedDict
 from collections.abc import Callable
@@ -10,10 +11,11 @@ from typing import Any
 import httpx
 from aiohttp import web
 
-from .tool_runtime import BuiltinRoute, ToolRuntime
+from .tool_runtime import BuiltinRoute, DiscoveryTracker, ToolRuntime
 from ..exceptions import PlatformError
 
 BUILTIN_NAME = "aidev_runtime"
+logger = logging.getLogger(__name__)
 _SESSION = "Mcp-Session-Id"
 _MAX_SESSIONS = 64
 _VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -62,16 +64,24 @@ def _content(value, failed=False):
 
 
 class BuiltinMCP:
-    def __init__(self, route: BuiltinRoute, token_provider, *, is_active: Callable[[], bool] | None = None):
+    def __init__(
+        self,
+        route: BuiltinRoute,
+        token_provider,
+        *,
+        is_active: Callable[[], bool] | None = None,
+        discovery_tracker: DiscoveryTracker | None = None,
+    ):
         self.route = route
         self.token_provider = token_provider
         self.is_active = is_active
+        self.discovery_tracker = discovery_tracker
         self._sessions: OrderedDict[str, ToolRuntime] = OrderedDict()
 
     def _initialize(self, rid, version):
         # 一个回环地址可能服务多个 MCP 客户端，按协议会话隔离发现记录，不依赖 TCP 连接。
         session_id = secrets.token_urlsafe(24)
-        self._sessions[session_id] = ToolRuntime(self.route, self.token_provider)
+        self._sessions[session_id] = ToolRuntime(self.route, self.token_provider, tracker=self.discovery_tracker)
         if len(self._sessions) > _MAX_SESSIONS:
             self._sessions.popitem(last=False)
         response = _reply(
@@ -144,9 +154,16 @@ class BuiltinMCP:
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     return _reply(rid, error=(-32602, "Invalid params"))
                 return _reply(rid, _content(await runtime.call(name, arguments)))
-        except (PlatformError, httpx.HTTPError, KeyError, TypeError, ValueError, RecursionError):
+        except (PlatformError, httpx.HTTPError, KeyError, TypeError, ValueError, RecursionError) as exc:
             # 不向引擎回传上游错误正文、请求地址或鉴权头。写操作失败不自动重试。
             if method == "tools/list":
+                logger.warning(
+                    "Builtin MCP tool discovery failed: error=%s status=%s api_code=%s generation=%s",
+                    type(exc).__name__,
+                    getattr(exc, "status_code", None),
+                    getattr(exc, "api_code", None),
+                    self.route.generation,
+                )
                 return _reply(rid, error=(-32603, "Tool discovery failed"))
             return _reply(rid, _content("工具不可用、参数无效或调用失败，请检查权限及执行状态。", True))
         return _reply(rid, error=(-32601, "Method not found"))

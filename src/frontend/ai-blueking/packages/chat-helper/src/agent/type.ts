@@ -90,12 +90,52 @@ export interface IAgentCommandComponentApi {
   type: string;
 }
 
+export interface IAgentCapabilitiesApi {
+  msg_delete?: boolean;
+  msg_edit?: boolean;
+  msg_observability?: boolean;
+  msg_rebuild?: boolean;
+  session_fork?: boolean;
+  session_steer?: boolean;
+  [key: string]: unknown;
+}
+
+export interface IAgentCapabilities {
+  messageDelete?: boolean;
+  messageEdit?: boolean;
+  messageRebuild?: boolean;
+  msgObservability?: boolean;
+  sessionFork?: boolean;
+  sessionSteer?: boolean;
+  [key: string]: unknown;
+}
+
+/** GET agent/observability/ 原始响应 */
+export interface IAgentObservabilityApi {
+  app_name?: string;
+  bkmonitor_url?: string;
+  enabled?: boolean;
+  space_uid?: string;
+  trace_url_template?: string;
+}
+
+/** GET agent/observability/ 归一化结果；关闭时四键为空串 */
+export interface IAgentObservability {
+  appName: string;
+  bkmonitorUrl: string;
+  enabled: boolean;
+  spaceUid: string;
+  traceUrlTemplate: string;
+}
+
 export interface IAgentInfo {
   agentName?: string;
   /** Agent 类型：single 为普通智能体，claw 为 Claw 智能体，flow 为流程智能体 */
   agentType?: 'claw' | 'flow' | 'single' | string;
   /** 后端 agent_sdk_version，如 2.2.2rc17；用于上传等接口兼容分流 */
   agentSdkVersion?: string;
+  /** agent/info 的 capabilities，已映射本次消费的键，其余字段原样保留 */
+  capabilities?: IAgentCapabilities;
   relatedSkills?: IRelatedSkill[];
   resources?: IAgentResourceItem[];
   saasUrl?: string;
@@ -122,6 +162,7 @@ export interface IAgentInfoApi {
   /** Agent 类型：single 为普通智能体，claw 为 Claw 智能体，flow 为流程智能体 */
   agent_type?: 'claw' | 'flow' | 'single' | string;
   agent_sdk_version?: string;
+  capabilities?: IAgentCapabilitiesApi;
   related_skills?: IRelatedSkillApi[];
   resources?: IAgentResourceItem[];
   saas_url?: string;

@@ -8,6 +8,7 @@ from ..base import RuntimeSpec, validate_mcp_server
 from ...enums import EngineType
 from ...packages.storage import write_private
 from ...protocols.models import Bundle, Settings
+from ...services.builtin_mcp import BUILTIN_NAME
 
 
 class PiSpec(RuntimeSpec):
@@ -29,11 +30,19 @@ class PiSpec(RuntimeSpec):
     def render_mcp(self, servers: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
         for name, server in servers.items():
-            url, _transport, headers, selected = validate_mcp_server(name, server)
-            # 保留 HTTP 配置，内置 MCP 由 Pi 扩展注册，headers 由本地 mcp_proxy 注入。
-            entry: dict[str, Any] = {"url": url, "headers": headers}
-            if selected is not None and not selected:
-                entry["enabled"] = False
+            url, transport, headers, selected = validate_mcp_server(name, server)
+            normalized_transport = "sse" if transport == "sse" else "streamable-http"
+            # 保留 HTTP/SSE 配置与白名单，内置 MCP 由 aidev-context.js 注册，headers 仅在内存供本地 mcp_proxy 注入。
+            entry: dict[str, Any] = {
+                "url": url,
+                "transport": normalized_transport,
+                "headers": headers,
+            }
+            if selected is not None:
+                if not selected:
+                    entry["enabled"] = False
+                else:
+                    entry["selectedTools"] = list(selected)
             result[name] = entry
         return result
 
@@ -49,10 +58,12 @@ class PiSpec(RuntimeSpec):
         del final, shared
         config = json.loads(json.dumps(settings.native_config))
 
-        # 含鉴权头的 MCP 均经 Adapter 本地回环 mcp_proxy 转发，不把凭据写入磁盘配置。
+        # 外部 MCP 均经 Adapter 本地回环 mcp_proxy 转发，不把凭据写入磁盘配置；
+        # 内置 aidev_runtime 仅由 aidev-context.js 通过 AIDEV_PI_BUILTIN_MCP 加载，避免重复注册与双握手。
         sanitized_mcp = {
             name: {key: value for key, value in server.items() if key != "headers"}
             for name, server in mcp_servers.items()
+            if name != BUILTIN_NAME
         }
         write_private(stage / "mcp.json", json.dumps({"mcpServers": sanitized_mcp}, ensure_ascii=False, indent=2))
 
@@ -62,6 +73,7 @@ class PiSpec(RuntimeSpec):
             models_doc = config["models"]
         if isinstance(config.get("settings"), dict):
             settings_doc = config["settings"]
+        settings_doc.setdefault("enableInstallTelemetry", False)
 
         if settings.platform_model or settings.hermes_platform_model:
             if not bundle.model_code:
@@ -70,7 +82,14 @@ class PiSpec(RuntimeSpec):
             bkaidev = providers.get("bkaidev") if isinstance(providers, dict) else None
             if not isinstance(bkaidev, dict) or not bkaidev.get("baseUrl"):
                 raise ValueError("Pi platform model requires models.providers.bkaidev.baseUrl configuration")
-            bkaidev["models"] = [{"id": bundle.model_code, "name": bundle.model_code}]
+            # Pi 未声明 input 时默认为纯文本，会将 RPC 图片替换为占位符。
+            bkaidev["models"] = [
+                {
+                    "id": bundle.model_code,
+                    "name": bundle.model_code,
+                    "input": ["text", "image"] if bundle.support_vision else ["text"],
+                }
+            ]
             settings_doc["defaultProvider"] = "bkaidev"
             settings_doc["defaultModel"] = bundle.model_code
 

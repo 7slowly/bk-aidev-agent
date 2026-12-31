@@ -32,6 +32,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InterruptReason, MessageContentType, MessageRole, MessageStatus } from '../../../ag-ui/types';
 import { LOADING_MESSAGE_ID, RenderMode } from '../../../common';
 import { MessageToolsStatus } from '../../../types/tool';
+import { getVisibleMessageGroups } from './get-visible-message-groups';
 import MessageContainer from './message-container.vue';
 
 import type { AssistantMessage, Message, ToolMessage, UserMessage } from '../../../ag-ui/types';
@@ -198,12 +199,18 @@ const createUserMessage = (id: string, content: string, messageId = 1): UserMess
   status: MessageStatus.Complete,
 });
 
-const createAssistantMessage = (id: string, content: string, messageId = 2): AssistantMessage => ({
+const createAssistantMessage = (
+  id: string,
+  content: string,
+  messageId = 2,
+  property?: AssistantMessage['property'],
+): AssistantMessage => ({
   id,
   content,
   messageId,
   role: MessageRole.Assistant,
   status: MessageStatus.Complete,
+  ...(property ? { property } : {}),
 });
 
 const createToolMessage = (
@@ -717,6 +724,13 @@ describe('MessageContainer', () => {
   });
 
   describe('滚动按钮测试', () => {
+    it('关闭停止生成时保留生成状态，不展示消息区停止入口', () => {
+      wrapper = mount(MessageContainer, {
+        props: { ...defaultProps, messageStatus: MessageStatus.Streaming, features: { stopGeneration: false } },
+      });
+      expect(wrapper.find('.mock-close-circle-icon').exists()).toBe(false);
+    });
+
     it('流式状态时应该显示停止生成按钮', async () => {
       wrapper = mount(MessageContainer, {
         props: {
@@ -1307,6 +1321,29 @@ describe('MessageContainer', () => {
   });
 
   describe('Loading 消息组测试', () => {
+    it('连接结束未收到 RUN_FINISHED 时移除悬空的初始化进度，保留已经返回的失败文案', () => {
+      const progress = {
+        id: '',
+        messageId: '',
+        role: MessageRole.Activity,
+        activityType: 'run.initialization',
+        status: MessageStatus.Streaming,
+        content: { threadId: 's1', runId: 'r1', operation: 'config_reload', status: 'started', message: '正在更新配置…' },
+      } satisfies Message;
+      const group = { type: MessageRole.Loading, messages: [progress], uid: 'init', checked: false, isHover: false };
+      expect(getVisibleMessageGroups([group], RenderMode.Chat)).toEqual([group]);
+      expect(getVisibleMessageGroups([group], RenderMode.Chat, MessageStatus.Streaming)).toEqual([group]);
+      expect(getVisibleMessageGroups([group], RenderMode.Chat, MessageStatus.Complete)).toEqual([]);
+
+      const failed: Message = {
+        ...progress,
+        status: MessageStatus.Error,
+        content: { ...progress.content, status: 'failed', message: '更新配置失败' },
+      };
+      const failedGroup = { ...group, messages: [failed] };
+      expect(getVisibleMessageGroups([failedGroup], RenderMode.Chat, MessageStatus.Complete)).toEqual([failedGroup]);
+    });
+
     it('最后一条消息是用户消息时应该追加 Loading 消息组', async () => {
       const messages: Message[] = [createUserMessage('1', 'Hello', 1)];
 
@@ -1933,7 +1970,7 @@ describe('MessageContainer', () => {
       expect((stopBtn?.element as HTMLElement).style.display).toBe('none');
     });
 
-    it('renderMode 为 Test 时 MessageTools 应过滤掉 share 按钮', async () => {
+    it('renderMode 为 Test 时 MessageTools 应过滤掉 share 和 fork 按钮', async () => {
       const messages: Message[] = [createAssistantMessage('1', 'Hello', 1)];
 
       wrapper = mount(MessageContainer, {
@@ -1944,8 +1981,8 @@ describe('MessageContainer', () => {
 
       const messageTools = wrapper.find('.mock-message-tools');
       expect(messageTools.exists()).toBe(true);
-      // 内置 copy / rebuild / fork，过滤掉 share
-      expect(Number(messageTools.attributes('data-tools-count'))).toBe(3);
+      // 调试模式只保留 copy / rebuild。
+      expect(Number(messageTools.attributes('data-tools-count'))).toBe(2);
     });
 
     it('renderMode 为 Chat 时 MessageTools 应包含全部工具按钮', async () => {
@@ -1983,6 +2020,7 @@ describe('MessageContainer', () => {
       JSON.parse(w.find('.mock-message-tools').attributes(attr) ?? '[]') as Array<{
         description?: string;
         id?: string;
+        menuItems?: Array<{ id?: string }>;
       }>;
 
     const mountAssistant = (extra: Record<string, unknown>) => {
@@ -1991,6 +2029,23 @@ describe('MessageContainer', () => {
         props: { ...defaultProps, messages, messageGroups: buildGroups(messages), ...extra },
       });
     };
+
+    it('统一过滤两组工具，包括移动到主栏的删除，保留业务按钮和分项反馈', async () => {
+      wrapper = mountAssistant({
+        messageTools: [{ id: 'delete' }, { id: 'save' }],
+        features: {
+          sessionFork: false,
+          messageRebuild: false,
+          messageCopy: { assistant: false },
+          messageDelete: { assistant: false },
+          messageFeedback: { unlike: false },
+        },
+      });
+      expect(readTools(wrapper, 'data-tools-json').map(tool => tool.id)).toEqual(['share', 'save']);
+      expect(readTools(wrapper, 'data-update-tools-json').map(tool => tool.id)).toEqual(['like']);
+      await wrapper.setProps({ features: { messageFeedback: false, messageDelete: { user: false } } });
+      expect(readTools(wrapper, 'data-update-tools-json').map(tool => tool.id)).toEqual(['delete']);
+    });
 
     it('传入 messageTools 中的新 id 应追加到内置列表末尾', async () => {
       wrapper = mountAssistant({ messageTools: [{ id: 'save', name: '保存', description: '保存' }] });
@@ -2009,8 +2064,8 @@ describe('MessageContainer', () => {
       expect(tools.find(tool => tool.id === 'copy')?.description).toBe('复制全文');
     });
 
-    it('messageTools 中标记 hidden 的内置项应被过滤', async () => {
-      wrapper = mountAssistant({ messageTools: [{ id: 'share', hidden: true }] });
+    it('features 关闭分享后应过滤分享按钮', async () => {
+      wrapper = mountAssistant({ features: { messageShare: false } });
       await nextTick();
 
       const tools = readTools(wrapper, 'data-tools-json');
@@ -2025,12 +2080,10 @@ describe('MessageContainer', () => {
       expect(tools.map(tool => tool.id)).toEqual(['like', 'unlike', 'delete']);
     });
 
-    it('传入 updateTools 的新 id 应追加，hidden 项应被过滤', async () => {
+    it('关闭删除时 updateTools 应保留业务追加的工具', async () => {
       wrapper = mountAssistant({
-        updateTools: [
-          { id: 'collect', name: '收藏', description: '收藏' },
-          { id: 'delete', hidden: true },
-        ],
+        updateTools: [{ id: 'collect', name: '收藏', description: '收藏' }],
+        features: { messageDelete: false },
       });
       await nextTick();
 
@@ -2038,24 +2091,59 @@ describe('MessageContainer', () => {
       expect(tools.map(tool => tool.id)).toEqual(['like', 'unlike', 'collect']);
     });
 
+    it('动态 updateTools 只接收当前组消息，各组独立合并内置工具', () => {
+      const first = createAssistantMessage('1', 'first', 1);
+      const second = createAssistantMessage('2', 'second', 2);
+      const last = createAssistantMessage('4', 'last', 4);
+      const messages = [first, second, createUserMessage('3', 'next', 3), last];
+      const updateTools = vi.fn((group: readonly Message[]) =>
+        group.length > 1 ? [{ id: 'like', description: '有用' }, { id: 'collect' }] : [],
+      );
+      wrapper = mountAssistant({ messages, messageGroups: buildGroups(messages), updateTools });
+
+      expect(updateTools).toHaveBeenCalledWith([first, second]);
+      expect(updateTools).toHaveBeenCalledWith([last]);
+      const groups = wrapper.findAll('.mock-message-tools');
+      expect(groups).toHaveLength(2);
+      expect(readTools(wrapper, 'data-update-tools-json')[0].description).toBe('有用');
+      expect(groups[0].attributes('data-update-tools-count')).toBe('4');
+      expect(groups[1].attributes('data-update-tools-count')).toBe('3');
+    });
+
+    it('动态工具与静态工具遵循同一套功能开关，保留传入的菜单及顺序', async () => {
+      const menuItems = [{ id: 'copyRequestId' }];
+      wrapper = mountAssistant({
+        updateTools: () => [{ id: 'more', menuItems }],
+        features: { messageObservability: true },
+      });
+      const tools = readTools(wrapper, 'data-update-tools-json');
+      expect(tools.map(tool => tool.id)).toEqual(['like', 'unlike', 'delete', 'more']);
+      expect(tools[3].menuItems).toEqual(menuItems);
+
+      await wrapper.setProps({ features: { messageObservability: false, messageDelete: false } });
+      expect(readTools(wrapper, 'data-update-tools-json').map(tool => tool.id)).toEqual(['like', 'unlike']);
+      await wrapper.setProps({ updateTools: [{ id: 'collect' }] });
+      expect(readTools(wrapper, 'data-update-tools-json').map(tool => tool.id)).toEqual(['like', 'unlike', 'collect']);
+    });
+
     it('userMessageTools 应透传给 MessageRender 的 messageTools', async () => {
       const userMessage = createUserMessage('u1', '你好', 1);
-      const hiddenTools = [
-        { id: 'edit', hidden: true },
-        { id: 'delete', hidden: true },
+      const userTools = [
+        { id: 'edit', name: '修改' },
+        { id: 'delete', name: '移除' },
       ];
       wrapper = mount(MessageContainer, {
         props: {
           ...defaultProps,
           messages: [userMessage],
           messageGroups: buildGroups([userMessage]),
-          userMessageTools: hiddenTools,
+          userMessageTools: userTools,
         },
       });
       await nextTick();
 
       const render = wrapper.find('.mock-message-render');
-      expect(JSON.parse(render.attributes('data-user-tools-json') ?? '[]')).toEqual(hiddenTools);
+      expect(JSON.parse(render.attributes('data-user-tools-json') ?? '[]')).toEqual(userTools);
     });
   });
 
@@ -2258,12 +2346,12 @@ describe('MessageContainer', () => {
       await wrapper.findAll('.ai-message-process-header')[0].trigger('click');
       expect(visibleIds()).toEqual(['1', 'flow', '3', '4', 'approval', '6']);
 
-      await wrapper.setProps({ enableMessageCollapse: false });
+      await wrapper.setProps({ features: { messageCollapse: false } });
       expect(visibleIds()).toEqual(['1', '2', 'flow', '3', '4', '5', 'approval', '6']);
       expect(wrapper.find('.ai-message-process-header').exists()).toBe(false);
       expect(wrapper.findAll('.mock-message-tools')).toHaveLength(renderMode === RenderMode.Share ? 0 : 2);
 
-      await wrapper.setProps({ enableMessageCollapse: true });
+      await wrapper.setProps({ features: { messageCollapse: true } });
       expect(visibleIds()).toEqual(['1', 'flow', '3', '4', 'approval', '6']);
       expect(wrapper.findAll('.ai-message-process-header')).toHaveLength(2);
     });

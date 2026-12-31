@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 from unittest.mock import ANY, Mock
 
@@ -252,7 +253,10 @@ def test_stream_attaches_only_after_actual_run_receipt(spec, handler, monkeypatc
 @pytest.mark.parametrize("task_id", ["task-id", None])
 def test_waiting_heartbeat_until_first_chunk(spec, handler, monkeypatch, task_id):
     clock = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    test_thread = threading.get_ident()
+    real_monotonic = time.monotonic
+    real_sleep = time.sleep
+    monkeypatch.setattr(time, "monotonic", lambda: clock if threading.get_ident() == test_thread else real_monotonic())
     handler.is_stopped.return_value = False
     handler.acquire_consumer.return_value = "consumer"
     handler.CONSUMER_HEARTBEAT_TIMEOUT = 60
@@ -271,7 +275,13 @@ def test_waiting_heartbeat_until_first_chunk(spec, handler, monkeypatch, task_id
             return [f"chunk-{offset}"], offset + 1
         raise TimeoutError
 
-    monkeypatch.setattr(time, "sleep", advance)
+    def sleep_on_test_thread(seconds):
+        if threading.get_ident() == test_thread:
+            advance(seconds)
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep_on_test_thread)
     handler.get_messages_since.side_effect = poll
     stream = ChatDispatcher(spec)._consume(spec, handler, task_id)
     if task_id:
@@ -403,8 +413,11 @@ def test_exhausted_stream_read_returns_terminal_events(spec, handler, monkeypatc
         spec.trace_context = tracing.trace_headers()
     handler.get_messages_since.side_effect = StreamReadError(ConnectionResetError())
     events = [json.loads(chunk[6:]) for chunk in ChatDispatcher(spec)._consume(spec, handler, "task-id")]
+    expected_trace_id = format(request.get_span_context().trace_id, "032x")
     assert [event["type"] for event in events] == ["RAW", "RAW", "RUN_ERROR", "RUN_FINISHED"]
     assert events[-2]["message"] == "ConnectionResetError"
+    assert events[-2]["traceId"] == expected_trace_id
+    assert events[-1]["traceId"] == expected_trace_id
     handler.mark_completed.assert_not_called()
     receipt = next(span for span in exporter.get_finished_spans() if span.name == "bkplugin.chat.web.startup_receipt")
     assert receipt.parent.span_id == request.get_span_context().span_id
@@ -412,6 +425,18 @@ def test_exhausted_stream_read_returns_terminal_events(spec, handler, monkeypatc
     assert receipt.status.description == "ConnectionResetError"
     assert not receipt.attributes
     provider.shutdown()
+
+
+def test_attach_consume_does_not_leak_consumer_span_trace_id(spec, handler, monkeypatch):
+    monkeypatch.setattr("aidev_agent.utils.event.get_current_trace_id", lambda: "7" * 32)
+    spec.trace_context = {}
+    handler.is_stopped.return_value = True
+    handler.supports_replay_from_start.return_value = True
+    handler.get_messages_since.return_value = ([], 0)
+    # task_id=None 模拟 attach 消费路径：消费侧收尾不应把 Web 消费端 Span 写入 RUN_FINISHED
+    events = [json.loads(chunk[6:]) for chunk in ChatDispatcher(spec)._consume(spec, handler, None)]
+    assert [event["type"] for event in events] == ["RAW", "RUN_FINISHED"]
+    assert "traceId" not in events[-1]
 
 
 @pytest.mark.parametrize("stream", [False, True])

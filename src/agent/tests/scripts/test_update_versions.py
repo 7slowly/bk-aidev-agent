@@ -115,6 +115,7 @@ def create_repo_fixture(repo_root: Path) -> None:
         [project]
         version = "1.1.0rc5"
         dependencies = [
+            "aidev-agent==1.1.0b12",
             "aidev-bkplugin==1.1.0b9",
             "aidev-ai-blueking==2.0.0.dev31",
         ]
@@ -123,13 +124,26 @@ def create_repo_fixture(repo_root: Path) -> None:
     write_file(
         repo_root / "template/remote/{{cookiecutter.project_name}}/requirements.txt",
         """
+        aidev-agent==1.1.0b12
         aidev-bkplugin==1.1.0b9
         aidev-ai-blueking==2.0.0.dev31
         """,
     )
     write_file(
+        repo_root / "src/plugins/aidev_agent_adapter/pyproject.toml",
+        """
+        [project]
+        name = "aidev-agent-adapter"
+        version = "0.2.89"
+        """,
+    )
+    write_file(
         repo_root / "template/remote/{{cookiecutter.project_name}}/VERSION",
         """2.0.0rc12""",
+    )
+    write_file(
+        repo_root / "template/remote/{{cookiecutter.project_name}}/ADAPTER_VERSION",
+        """0.2.89\n""",
     )
 
 
@@ -151,6 +165,7 @@ def test_update_repo_versions_updates_all_target_files(tmp_path):
         "template/remote/{{cookiecutter.project_name}}/pyproject.toml",
         "template/remote/{{cookiecutter.project_name}}/requirements.txt",
         "template/remote/{{cookiecutter.project_name}}/VERSION",
+        "template/remote/{{cookiecutter.project_name}}/ADAPTER_VERSION",
     }
     assert 'version = "2.0.0b1"' in (repo_root / "src/agent/pyproject.toml").read_text(encoding="utf-8")
     assert '"aidev-agent>=2.0.0b1"' in (repo_root / "src/plugins/aidev_bkplugin/pyproject.toml").read_text(
@@ -185,11 +200,13 @@ def test_update_repo_versions_updates_all_target_files(tmp_path):
         encoding="utf-8"
     )
     assert 'version = "2.0.0b1"' in remote_pyproject
+    assert '"aidev-agent==2.0.0b1"' in remote_pyproject
     assert '"aidev-bkplugin==2.0.0b1"' in remote_pyproject
     assert '"aidev-ai-blueking==2.0.0.dev31"' in remote_pyproject
     remote_requirements = (repo_root / "template/remote/{{cookiecutter.project_name}}/requirements.txt").read_text(
         encoding="utf-8"
     )
+    assert "aidev-agent==2.0.0b1" in remote_requirements
     assert "aidev-bkplugin==2.0.0b1" in remote_requirements
     assert "aidev-ai-blueking==2.0.0.dev31" in remote_requirements
     assert (repo_root / "template/remote/{{cookiecutter.project_name}}/VERSION").read_text(
@@ -204,26 +221,25 @@ def test_update_repo_versions_updates_all_target_files(tmp_path):
     assert "invoke/1.0.0assistant" in readme_text
 
 
-def test_update_repo_versions_updates_only_selected_template(tmp_path):
+@pytest.mark.parametrize("selected, skipped", [("builtin", "remote"), ("remote", "builtin")])
+def test_update_repo_versions_updates_only_selected_template(tmp_path, selected, skipped):
     module = load_update_versions_module()
     repo_root = tmp_path / "repo"
     create_repo_fixture(repo_root)
+    untouched = repo_root / "template" / skipped / "{{cookiecutter.project_name}}"
+    before = {path: path.read_bytes() for path in untouched.iterdir() if path.is_file()}
 
-    updated_files = module.update_repo_versions(repo_root, "2.0.0b1", templates="remote")
+    module.update_repo_versions(repo_root, "2.0.0b1", templates=selected)
 
-    assert "template/remote/{{cookiecutter.project_name}}/VERSION" in {p.as_posix() for p in updated_files}
-    assert "template/builtin/{{cookiecutter.project_name}}/VERSION" not in {p.as_posix() for p in updated_files}
-    assert (repo_root / "template/remote/{{cookiecutter.project_name}}/VERSION").read_text(
-        encoding="utf-8"
-    ) == "2.0.0b1"
-    assert (repo_root / "template/builtin/{{cookiecutter.project_name}}/VERSION").read_text(
-        encoding="utf-8"
-    ) == "2.0.0rc12"
+    target = repo_root / "template" / selected / "{{cookiecutter.project_name}}"
+    assert (target / "VERSION").read_text(encoding="utf-8") == "2.0.0b1"
+    assert "aidev-bkplugin==2.0.0b1" in (target / "requirements.txt").read_text(encoding="utf-8")
+    assert all(path.read_bytes() == content for path, content in before.items())
 
 
-def test_parse_templates_defaults_to_builtin():
+def test_parse_templates_defaults_to_builtin_and_remote():
     module = load_update_versions_module()
-    assert module.parse_templates(None) == ("builtin",)
+    assert module.parse_templates(None) == ("builtin", "remote")
 
 
 @pytest.mark.parametrize("raw_templates", ["", "   ", "builtin,", ",remote", "unknown"])
@@ -233,7 +249,7 @@ def test_parse_templates_rejects_empty_or_unknown(raw_templates):
         module.parse_templates(raw_templates)
 
 
-def test_main_defaults_to_builtin_when_templates_omitted(tmp_path, monkeypatch, capsys):
+def test_main_updates_both_templates_by_default(tmp_path, monkeypatch, capsys):
     module = load_update_versions_module()
     repo_root = tmp_path / "repo"
     create_repo_fixture(repo_root)
@@ -244,12 +260,11 @@ def test_main_defaults_to_builtin_when_templates_omitted(tmp_path, monkeypatch, 
         ["update_versions.py", "2.0.0b1", "--repo-root", str(repo_root)],
     )
     assert module.main() == 0
-    assert (repo_root / "template/builtin/{{cookiecutter.project_name}}/VERSION").read_text(
-        encoding="utf-8"
-    ) == "2.0.0b1"
-    assert (repo_root / "template/remote/{{cookiecutter.project_name}}/VERSION").read_text(
-        encoding="utf-8"
-    ) == "2.0.0rc12"
+    for name in ("builtin", "remote"):
+        template = repo_root / "template" / name / "{{cookiecutter.project_name}}"
+        assert (template / "VERSION").read_text(encoding="utf-8") == "2.0.0b1"
+        for filename in ("pyproject.toml", "requirements.txt"):
+            assert "aidev-bkplugin==2.0.0b1" in (template / filename).read_text(encoding="utf-8")
     assert "Error:" not in capsys.readouterr().out
 
 
@@ -326,7 +341,11 @@ def test_sync_template_sdk_versions_supports_selected_templates(tmp_path):
     assert {path.as_posix() for path in updated_files} == {
         "template/remote/{{cookiecutter.project_name}}/pyproject.toml",
         "template/remote/{{cookiecutter.project_name}}/requirements.txt",
+        "template/remote/{{cookiecutter.project_name}}/ADAPTER_VERSION",
     }
+    for filename in ("pyproject.toml", "requirements.txt"):
+        remote = repo_root / "template/remote/{{cookiecutter.project_name}}" / filename
+        assert "aidev-agent==1.1.0b13" in remote.read_text(encoding="utf-8")
     assert '"aidev-bkplugin==1.1.0b9"' in (
         repo_root / "template/remote/{{cookiecutter.project_name}}/pyproject.toml"
     ).read_text(encoding="utf-8")
@@ -340,3 +359,172 @@ def test_normalize_versions_rejects_unsafe_version_strings(bad_version):
     module = load_update_versions_module()
     with pytest.raises(ValueError, match="Invalid version string"):
         module.normalize_versions(bad_version)
+
+
+def _set_adapter_fixture(
+    repo_root: Path, pyproject_version: str = "0.2.89", template_version: str | None = "0.2.89"
+) -> None:
+    write_file(
+        repo_root / "src/plugins/aidev_agent_adapter/pyproject.toml",
+        f"""
+        [project]
+        name = "aidev-agent-adapter"
+        version = "{pyproject_version}"
+        """,
+    )
+    adapter_version_file = repo_root / "template/remote/{{cookiecutter.project_name}}/ADAPTER_VERSION"
+    if template_version is None:
+        adapter_version_file.unlink(missing_ok=True)
+    else:
+        write_file(adapter_version_file, f"{template_version}\n")
+
+
+def test_real_repo_adapter_version_matches_template():
+    module = load_update_versions_module()
+    repo_root = Path(__file__).resolve().parents[4]
+    version = module.check_adapter_version_consistency(repo_root)
+    assert version == module.read_adapter_version(repo_root)
+
+
+@pytest.mark.parametrize("initial_template_version", ["0.2.89", None])
+def test_bulk_release_version_reads_adapter_version_from_pyproject_even_with_builtin_only(
+    tmp_path, monkeypatch, capsys, initial_template_version
+):
+    """不传 adapter 参数，批量发版直接读取 aidev_agent_adapter/pyproject.toml 写入 remote/ADAPTER_VERSION"""
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, "0.2.90", initial_template_version)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["update_versions.py", "3.2.0rc305", "--templates", "builtin", "--repo-root", str(repo_root)],
+    )
+    assert module.main() == 0
+    assert "Error:" not in capsys.readouterr().out
+    assert (repo_root / "template/builtin/{{cookiecutter.project_name}}/VERSION").read_text(
+        encoding="utf-8"
+    ) == "3.2.0rc305"
+    # 仅选 builtin 时，remote 的 SDK 版本保持原样，ADAPTER_VERSION 直接从源包 pyproject.toml 同步
+    assert (repo_root / "template/remote/{{cookiecutter.project_name}}/VERSION").read_text(
+        encoding="utf-8"
+    ) == "2.0.0rc12"
+    assert '"aidev-bkplugin==1.1.0b9"' in (
+        repo_root / "template/remote/{{cookiecutter.project_name}}/pyproject.toml"
+    ).read_text(encoding="utf-8")
+    assert module.check_adapter_version_consistency(repo_root) == "0.2.90"
+
+
+@pytest.mark.parametrize("bad_adapter_version", ["0.2.90rc01", "0.2.90.dev1", "01.2.3", "0.2", "latest"])
+def test_bulk_release_rejects_invalid_adapter_pyproject_without_modifying_files(
+    tmp_path, monkeypatch, capsys, bad_adapter_version
+):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, bad_adapter_version, "0.2.89")
+    before = {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()}
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["update_versions.py", "3.2.0rc305", "--templates", "builtin,remote", "--repo-root", str(repo_root)],
+    )
+    assert module.main() == 1
+    assert "Error:" in capsys.readouterr().out
+    assert {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()} == before
+
+
+def test_bulk_release_fails_when_adapter_pyproject_missing(tmp_path, monkeypatch, capsys):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    (repo_root / "src/plugins/aidev_agent_adapter/pyproject.toml").unlink()
+    before = {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()}
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["update_versions.py", "3.2.0rc305", "--templates", "builtin", "--repo-root", str(repo_root)],
+    )
+    assert module.main() == 1
+    assert "Error:" in capsys.readouterr().out
+    assert {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()} == before
+
+
+def test_check_and_sync_adapter_version_consistency(tmp_path, monkeypatch, capsys):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, "0.2.90", "0.2.89")
+
+    with pytest.raises(ValueError, match="Adapter version mismatch"):
+        module.check_adapter_version_consistency(repo_root)
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--sync-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 0
+    assert module.check_adapter_version_consistency(repo_root) == "0.2.90"
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--check-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 0
+    assert "Adapter version consistent: 0.2.90" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scenario", ["missing_file", "mismatch"])
+def test_check_adapter_version_cli_fails_on_missing_or_mismatch(tmp_path, monkeypatch, capsys, scenario):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, "0.2.90", None if scenario == "missing_file" else "0.2.89")
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--check-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 1
+    assert "Error:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prerelease_version", ["0.2.90a1", "0.2.90b2", "0.2.90rc1"])
+def test_sync_and_check_adapter_version_accepts_prerelease_suffixes(tmp_path, monkeypatch, capsys, prerelease_version):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, prerelease_version, "0.2.89")
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--sync-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 0
+    assert module.check_adapter_version_consistency(repo_root) == prerelease_version
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--check-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 0
+    assert f"Adapter version consistent: {prerelease_version}" in capsys.readouterr().out
+
+
+def test_sync_adapter_version_cli_fails_on_invalid_source_version(tmp_path, monkeypatch, capsys):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    _set_adapter_fixture(repo_root, "0.2.90.dev1", "0.2.89")
+
+    monkeypatch.setattr(sys, "argv", ["update_versions.py", "--sync-adapter-version", "--repo-root", str(repo_root)])
+    assert module.main() == 1
+    assert "Error:" in capsys.readouterr().out
+    assert (repo_root / "template/remote/{{cookiecutter.project_name}}/ADAPTER_VERSION").read_text(
+        encoding="utf-8"
+    ).strip() == "0.2.89"
+
+
+@pytest.mark.parametrize("bad_version", ['1.0.0"\nmalicious="1', "1.0.0;rm -rf /", "invalid-ver"])
+def test_main_rejects_invalid_bulk_version_without_modifying_files(tmp_path, monkeypatch, capsys, bad_version):
+    module = load_update_versions_module()
+    repo_root = tmp_path / "repo"
+    create_repo_fixture(repo_root)
+    before = {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()}
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["update_versions.py", bad_version, "--templates", "builtin,remote", "--repo-root", str(repo_root)],
+    )
+    assert module.main() == 1
+    assert "Error:" in capsys.readouterr().out
+    assert {path: path.read_bytes() for path in repo_root.rglob("*") if path.is_file()} == before

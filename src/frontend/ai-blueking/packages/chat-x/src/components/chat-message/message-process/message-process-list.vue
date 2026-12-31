@@ -4,7 +4,7 @@
     :class="{ 'is-enabled': enabled }"
   >
     <MessageProcessHeader
-      v-if="enabled && enableMessageCollapse"
+      v-if="enabled && features?.messageCollapse !== false"
       :collapsible="collapsible"
       :end-at="bounds.endAt"
       :expanded="collapsible && expanded"
@@ -25,19 +25,23 @@
   </div>
 </template>
 <script setup lang="ts">
-  import { computed, shallowRef, watch } from 'vue';
+  import { computed, provide, shallowRef, toRef, watch } from 'vue';
 
   import { t } from '../../../lang/lang';
   import MessageProcessHeader from './message-process-header.vue';
-  import { resolveProcessCollapseIndex, resolveProcessLabelKey } from './message-process-status';
+  import {
+    MESSAGE_GROUP_GENERATING_TOKEN,
+    resolveProcessCollapseIndex,
+    resolveProcessLabelKey,
+  } from './message-process-status';
   import { resolveLatestCreatedAt, toTimestamp } from './resolve-process-elapsed';
 
   import type { Message } from '../../../ag-ui/types';
 
   const props = withDefaults(
     defineProps<{
-      enableMessageCollapse?: boolean;
       enabled?: boolean;
+      features?: { messageCollapse?: boolean };
       /** 本轮是否仍在生成，由容器按「停止生成」按钮的同一判断传入 */
       generating?: boolean;
       messages: Message[];
@@ -45,7 +49,6 @@
       requestCreatedAt?: number | string;
     }>(),
     {
-      enableMessageCollapse: true,
       enabled: false,
       generating: false,
     },
@@ -55,9 +58,12 @@
     message: (props: { message: Message }) => unknown;
   }>();
 
+  // 默认渲染和自定义消息插槽共享本组生成状态，无需改写单条消息的协议状态。
+  provide(MESSAGE_GROUP_GENERATING_TOKEN, toRef(props, 'generating'));
+
   const expanded = shallowRef(false);
   const collapseIndex = computed(() => resolveProcessCollapseIndex(props.messages, props.generating));
-  const collapsible = computed(() => props.enableMessageCollapse && collapseIndex.value > 0);
+  const collapsible = computed(() => props.features?.messageCollapse !== false && collapseIndex.value > 0);
   const label = computed(() => t(resolveProcessLabelKey(props.messages, props.generating)));
   // 生成中不算耗时；终态从用户提问算到组内最晚的 createdAt，缺任一端则不显示
   const bounds = computed(() => {

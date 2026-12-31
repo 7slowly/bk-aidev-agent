@@ -1,8 +1,9 @@
-"""由用户沙箱发起管控连接；支持单 Socket 多路复用并向下兼容旧版独立会话 WSS。"""
+"""由用户沙箱发起管控连接；支持单 Socket 多路复用并向下兼容旧版独立会话 WS/WSS。"""
 
 import asyncio
 import json
 import logging
+import os
 import random
 import time
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from . import upgrade
 from .adapter import Adapter
 from ..protocols.models import ReloadConfiguration
 from ..telemetry import progress
-from ..telemetry.otel import drain_relay_spans, relay_enabled, restore_relay_spans
+from ..telemetry.otel import SERVING_PARENT, drain_relay_spans, relay_enabled, restore_relay_spans
 from ..telemetry.startup import startup_span
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,20 @@ MULTIPLEX_EVENT_QUEUE_SIZE = 64
 EVENT_ACK_WINDOW = 64
 EVENT_ACK_TIMEOUT = 30.0
 _PROPAGATOR = TraceContextTextMapPropagator()
+_WS_DEFAULT_PORTS = {"ws": 80, "wss": 443}
+
+
+def _turn_context(frame: dict, run_id: str) -> context.Context:
+    parent = _PROPAGATOR.extract(frame, context=context.Context())
+    raw = frame.get("serving_trace")
+    if not isinstance(raw, dict) or not isinstance(raw.get("traceparent"), str):
+        return parent
+    remote = _PROPAGATOR.extract({"traceparent": raw["traceparent"]}, context=context.Context())
+    client = trace.get_current_span(remote).get_span_context()
+    relay = trace.get_current_span(parent).get_span_context()
+    if client.is_valid and client.trace_id == relay.trace_id and client.span_id != relay.span_id:
+        return context.set_value(SERVING_PARENT, (run_id, relay, client), parent)
+    return parent
 
 
 def _reconnect_sleep_seconds(delay: float) -> float:
@@ -75,6 +90,7 @@ class _MultiplexWriter:
 
     def __init__(self, socket, *, event_queue_size: int = MULTIPLEX_EVENT_QUEUE_SIZE):
         self._socket = socket
+        self._prepared_sent = asyncio.Event()
         self._control: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self._events: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=event_queue_size)
         self._wakeup = asyncio.Event()
@@ -82,6 +98,14 @@ class _MultiplexWriter:
     async def send_control(self, kind: str, **fields: Any) -> None:
         self._control.put_nowait((kind, fields))
         self._wakeup.set()
+
+    async def report_prepared(self, **fields: Any) -> None:
+        # 交由唯一写协程发送。断连、背压或写协程已退出时，仍须执行已准备好的升级。
+        await self.send_control("adapter.prepared", **fields)
+        try:
+            await asyncio.wait_for(self._prepared_sent.wait(), timeout=1)
+        except TimeoutError:
+            logger.warning("Adapter preparation notice timed out")
 
     async def send_event(self, kind: str, **fields: Any) -> None:
         await self._events.put((kind, fields))
@@ -105,6 +129,8 @@ class _MultiplexWriter:
                 while not self._control.empty():
                     current_control = self._control.get_nowait()
                     await send_frame(self._socket, current_control[0], **current_control[1])
+                    if current_control[0] == "adapter.prepared":
+                        self._prepared_sent.set()
                     current_control = None
                 if not self._events.empty():
                     kind, fields = self._events.get_nowait()
@@ -116,6 +142,8 @@ class _MultiplexWriter:
         except BaseException:
             self.restore_unsent_spans(current_control)
             raise
+        finally:
+            self._prepared_sent.set()
 
 
 async def _send_relay_spans_multiplex(writer: _MultiplexWriter, epoch: int) -> None:
@@ -128,24 +156,26 @@ async def _send_relay_spans_multiplex(writer: _MultiplexWriter, epoch: int) -> N
 
 
 def origin(url: str) -> tuple[str, int]:
-    if not isinstance(url, str) or any(ch.isspace() or ord(ch) < 32 for ch in url):
-        raise ValueError("expected a secure Channel URL")
-    target = urlsplit(url)
+    if not isinstance(url, str) or any(ch.isspace() or ord(ch) < 32 or ch in "\\\x7f" for ch in url):
+        raise ValueError("expected a WebSocket Channel URL")
     try:
+        target = urlsplit(url)
         port = target.port
     except ValueError as exc:
-        raise ValueError("expected a secure Channel URL") from exc
+        raise ValueError("expected a WebSocket Channel URL") from exc
     if (
-        target.scheme != "wss"
+        target.scheme not in _WS_DEFAULT_PORTS
         or not target.hostname
         or "@" in target.netloc
-        or target.username
-        or target.password
+        or target.username is not None
+        or target.password is not None
+        or target.netloc.endswith(":")
         or target.fragment
+        or "#" in url
         or (port is not None and not 1 <= port <= 65535)
     ):
-        raise ValueError("expected a secure Channel URL")
-    return target.hostname, 443 if port is None else port
+        raise ValueError("expected a WebSocket Channel URL")
+    return target.hostname, _WS_DEFAULT_PORTS[target.scheme] if port is None else port
 
 
 async def _serve_multiplexed_runner(
@@ -276,13 +306,36 @@ async def _serve_multiplexed_runner(
             kind = frame.get("type")
             if kind == "adapter.upgrade" and frame.get("epoch") == epoch:
                 target = frame.get("version")
+                if not upgrade.should_upgrade(target):
+                    logger.info(
+                        "Skipping Adapter upgrade to %s; current version %s is already equal or newer",
+                        target,
+                        upgrade.CURRENT_VERSION,
+                    )
+                    continue
+                timings = {}
+                timing_token = upgrade.TIMINGS.set(timings)
                 try:
+                    reload = None
+                    source = frame.get("reload", frame)
+                    if "reload" in frame:
+                        if isinstance(source, dict):
+                            timings["generation"] = source.get("generation")
+                        reload = ReloadConfiguration.model_validate(source).for_runner(adapter.settings.version)
+                        if not adapter.settings.source_revision or reload["generation"] <= adapter.settings.generation:
+                            raise ValueError("stale update")
+                    carrier = {}
+                    _PROPAGATOR.inject(carrier, context=_PROPAGATOR.extract(source))
                     directory = await upgrade.prepare_upgrade(target)
                 except Exception as exc:
                     logger.warning("Adapter upgrade failed: %s", type(exc).__name__)
-                    await writer.send_control("adapter.upgrade_failed", epoch=epoch)
+                    await writer.send_control("adapter.upgrade_failed", epoch=epoch, **timings)
                     continue
-                raise upgrade.RestartAdapter(directory, adapter.settings)
+                finally:
+                    upgrade.TIMINGS.reset(timing_token)
+                if reload or frame.get("report_upgrade"):
+                    await writer.report_prepared(epoch=epoch, **timings)
+                raise upgrade.RestartAdapter(directory, adapter.settings, reload, carrier)
             if kind == "config.reload" and frame.get("epoch") == epoch and adapter.settings.source_revision:
                 try:
                     change = ReloadConfiguration.model_validate(frame).for_runner(adapter.settings.version)
@@ -346,12 +399,14 @@ async def _serve_multiplexed_runner(
                 )
                 continue
             if kind == "chat.submit":
-                parent = _PROPAGATOR.extract(frame)
+                parent = _turn_context(frame, run_id)
                 token = context.attach(parent)
                 try:
                     submit_kwargs: dict[str, Any] = {}
                     if frame.get("session_model") is not None:
                         submit_kwargs["session_model"] = frame["session_model"]
+                    if frame.get("images") is not None:
+                        submit_kwargs["images"] = frame["images"]
                     if frame.get("require_existing") is True:
                         submit_kwargs["require_existing"] = True
                     remote_session_id = frame.get("remote_session_id")
@@ -396,6 +451,18 @@ async def _serve_multiplexed_runner(
         writer.restore_unsent_spans()
 
 
+def _restart_timings():
+    """仅用于首次注册的观测字段，不能参与配置回执重放判断。"""
+    prepared = os.environ.pop("AIDEV_UPGRADE_PREPARED_NS", "")
+    executed = os.environ.pop("AIDEV_UPGRADE_EXEC_NS", "")
+    if not all(value.isdecimal() and len(value) <= 20 for value in (prepared, executed)):
+        return {}
+    start, end, now = int(prepared), int(executed), time.monotonic_ns()
+    if not start <= end <= now:
+        return {}
+    return {"exit_ms": (end - start) // 1_000_000, "restart_ms": (now - end) // 1_000_000}
+
+
 async def serve_runner(
     adapter: Adapter,
     url: str,
@@ -408,8 +475,11 @@ async def serve_runner(
     on_credential_refresh: Callable[[str, int], bool] | None = None,
 ) -> dict | None:
     receipt = receipt if receipt is not None else {}
+    restart_timings = _restart_timings()
     send_receipt = True
     origin(url)
+    if urlsplit(url).scheme == "ws":
+        logger.warning("Runner configured with plaintext ws://; use only on trusted networks")
     ticket_value: str | None = (
         ticket_file.get_secret_value().strip()
         if isinstance(ticket_file, SecretStr)
@@ -456,6 +526,7 @@ async def serve_runner(
                             sandbox_id=sandbox_id,
                             session_multiplex=True,
                             adapter_version=upgrade.CURRENT_VERSION,
+                            combined_update=True,
                             agent_version=adapter.settings.version,
                             **({"credential_refresh": True} if on_credential_refresh is not None else {}),
                             **({"persistent_sessions": True} if adapter.settings.persistent_sessions else {}),
@@ -469,6 +540,7 @@ async def serve_runner(
                                 else {}
                             ),
                             **grant,
+                            **restart_timings,
                             **({"gateway_ready_ms": gateway_ready_ms} if gateway_ready_ms is not None else {}),
                             **({"reconnect_ms": reconnect_ms} if reconnect_ms is not None else {}),
                             **carrier,
@@ -483,6 +555,7 @@ async def serve_runner(
                     disconnected_at = None
                     gateway_ready_ms = None
                     receipt.clear()
+                    restart_timings.clear()
                     startup_trace = None
                     epoch = ready["epoch"]
                     relay = relay_enabled() and ready.get("span_relay") is True

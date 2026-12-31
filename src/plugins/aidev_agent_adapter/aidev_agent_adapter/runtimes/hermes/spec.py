@@ -24,6 +24,27 @@ _PLUGIN_MANIFEST = {
     "description": "AIDev provider attempt observer",
     "provides_hooks": ["pre_api_request", "post_api_request", "api_request_error"],
 }
+_HERMES_OFFLINE_DEFAULTS: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
+    (("model_catalog",), {"enabled": False}),
+    (("models_dev",), {"url": "http://127.0.0.1:1/models.dev"}),
+    (("updates",), {"check": False}),
+    (("telemetry", "shared_metrics"), {"enabled": False, "send": False}),
+    (("auxiliary", "title_generation"), {"enabled": False, "model_upgrade_enabled": False}),
+    (("auth",), {"adopt_external_logins": False}),
+)
+
+
+def _apply_offline_defaults(config: dict[str, Any]) -> None:
+    """补充 Hermes 沙箱离线默认项，保留显式覆盖并防御非字典畸形配置。"""
+    for path, defaults in _HERMES_OFFLINE_DEFAULTS:
+        section: Any = config
+        for key in path:
+            if not isinstance(section, dict):
+                break
+            section = section.setdefault(key, {})
+        if isinstance(section, dict):
+            for key, value in defaults.items():
+                section.setdefault(key, value)
 
 
 def observer_revision() -> str:
@@ -86,6 +107,7 @@ class HermesSpec(RuntimeSpec):
             if not isinstance(model_section, dict) or not isinstance(bkaidev_provider, dict):
                 raise ValueError("Hermes platform model requires model and providers.bkaidev configuration")
             model_section["default"] = bundle.model_code
+            model_section["supports_vision"] = bundle.support_vision
             bkaidev_provider["default_model"] = bundle.model_code
         plugins = config.setdefault("plugins", {})
         if isinstance(plugins, dict):
@@ -108,4 +130,5 @@ class HermesSpec(RuntimeSpec):
                     manifest = {"name": BUILTIN_PLUGIN, "version": "1.0.0", "description": "AIDev built-in MCP client"}
                     write_private(root / "__init__.py", _BUILTIN_SOURCE)
                     write_private(root / "plugin.yaml", yaml.safe_dump(manifest))
+        _apply_offline_defaults(config)
         write_private(stage / "config.yaml", yaml.safe_dump(config, allow_unicode=True, sort_keys=False))

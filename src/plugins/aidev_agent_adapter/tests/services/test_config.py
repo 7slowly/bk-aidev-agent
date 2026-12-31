@@ -7,7 +7,14 @@ import pytest
 import yaml
 from aidev_agent_adapter.api.bk_aidev import PlatformClient
 from aidev_agent_adapter.exceptions import PlatformError
-from aidev_agent_adapter.services.config_sync import ConfigSynchronizer, render_mcp, unpack_skill
+from aidev_agent_adapter.protocols.models import Settings
+from aidev_agent_adapter.services.config_sync import (
+    MAX_SKILL_UNPACK_BYTES,
+    ConfigSynchronizer,
+    render_mcp,
+    unpack_skill,
+)
+from pydantic import ValidationError
 
 
 @pytest.mark.parametrize("engine", ["openclaw", "hermes"])
@@ -42,12 +49,12 @@ async def test_platform_to_native_profile(settings, platform, engine):
     await platform.close()
 
 
-@pytest.mark.parametrize("change", ["version", "permission", "identity", "prompt", "binding"])
+@pytest.mark.parametrize("change", ["skill_code", "permission", "identity", "prompt", "binding"])
 async def test_failed_update_preserves_previous(settings, platform, api_data, change):
     sync = ConfigSynchronizer(settings, platform)
     previous = await sync.sync()
-    if change == "version":
-        api_data["agent"]["skills"][0]["version"] = "missing"
+    if change == "skill_code":
+        api_data["agent"]["skills"][0]["skill_code"] = "missing"
     elif change == "permission":
         api_data["agent"]["allowed_access"] = False
     elif change == "identity":
@@ -160,6 +167,42 @@ def test_archive_rejects_unsafe_content(tmp_path, issue):
         unpack_skill(output.getvalue(), tmp_path / "skill", 1 if issue == "size" else 10000)
 
 
+def test_unpack_skill_default_limit_400mib_blocks_zip_bomb(tmp_path):
+    assert MAX_SKILL_UNPACK_BYTES == 400 * 1024 * 1024
+    output = io.BytesIO()
+    chunk = b"\x00" * (41 * 1024 * 1024)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("SKILL.md", "# Skill")
+        for index in range(10):
+            package.writestr(f"blob_{index}.bin", chunk)
+    with pytest.raises(ValueError, match="extraction limits"):
+        unpack_skill(output.getvalue(), tmp_path / "skill")
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected", "should_fail"),
+    [
+        ("OMIT", None, False),
+        (None, None, False),
+        (32 * 1024 * 1024, 32 * 1024 * 1024, False),
+        (0, None, True),
+        (-1, None, True),
+    ],
+)
+def test_settings_max_download_bytes_compatibility(settings, raw_value, expected, should_fail):
+    data = settings.model_dump()
+    data["access_token"] = "test-only-token"
+    if raw_value == "OMIT":
+        data.pop("max_download_bytes", None)
+    else:
+        data["max_download_bytes"] = raw_value
+    if should_fail:
+        with pytest.raises(ValidationError):
+            Settings.model_validate(data)
+    else:
+        assert Settings.model_validate(data).max_download_bytes == expected
+
+
 @pytest.mark.parametrize(
     "server",
     [
@@ -194,14 +237,18 @@ async def test_openclaw_uses_platform_model(settings, platform, api_data):
     sync = ConfigSynchronizer(settings, platform)
     try:
         revisions = []
-        for model in ["model-A", "model-B"]:
+        for model, vision in [("model-A", False), ("model-A", True), ("model-B", False)]:
+            api_data["agent"]["model"]["support_upload"] = {"vision": vision}
             api_data["agent"]["model"]["llm_code"] = model
             snapshot = await sync.sync()
             revisions.append(snapshot.revision)
             config = json.loads((snapshot.path / "openclaw.json").read_text())
             assert config["agents"]["defaults"]["model"] == "bkaidev/" + model
             assert config["models"]["providers"]["bkaidev"]["headers"]["X-Model-Name"] == model
-        assert revisions[0] != revisions[1]
+            assert config["models"]["providers"]["bkaidev"]["models"] == [
+                {"id": model, "name": model, "input": ["text", "image"] if vision else ["text"]}
+            ]
+        assert len(set(revisions)) == 3
         del api_data["agent"]["model"]["llm_code"]
         with pytest.raises(PlatformError):
             await sync.sync()

@@ -160,6 +160,43 @@ vi.mock('./delete-tool/delete-tool.vue', () => ({
   }),
 }));
 
+vi.mock('./more-tool/more-tool.vue', () => ({
+  default: defineComponent({
+    name: 'MoreTool',
+    props: {
+      id: { type: String, default: 'more' },
+      name: { type: String, default: '' },
+      description: { type: String, default: '' },
+      disabled: { type: Boolean, default: false },
+      loading: { type: Boolean, default: false },
+      menuItems: { type: Array, default: () => [] },
+      tippyOptions: { type: Object, default: undefined },
+    },
+    emits: ['action'],
+    setup(props, { emit }) {
+      return () =>
+        h(
+          'div',
+          {
+            class: ['mock-more-tool', props.disabled && 'is-disabled'],
+            'data-tool-id': props.id,
+          },
+          (props.menuItems as Array<{ id?: string; name?: string }>).map(item =>
+            h(
+              'button',
+              {
+                class: 'mock-more-item',
+                'data-tool-id': item.id,
+                onClick: () => emit('action', item),
+              },
+              item.name,
+            ),
+          ),
+        );
+    },
+  }),
+}));
+
 // Mock UserFeedback
 vi.mock('./user-feedback/user-feedback.vue', () => ({
   default: defineComponent({
@@ -196,6 +233,18 @@ describe('MessageTools', () => {
       wrapper = mount(MessageTools);
 
       expect(wrapper.find('.ai-message-tools-container').exists()).toBe(true);
+    });
+
+    it('旧工具配置里的 hidden 不透传为原生 HTML 属性', () => {
+      const legacy = [
+        { id: 'copy', hidden: true },
+        { id: 'delete', hidden: true },
+      ];
+      wrapper = mount(MessageTools, {
+        props: { messageTools: legacy, updateTools: [{ id: 'like', hidden: true } as any] },
+      });
+      expect(wrapper.findAll('[data-tool-id]')).toHaveLength(3);
+      expect(wrapper.find('[hidden]').exists()).toBe(false);
     });
 
     it('应该渲染默认的 messageTools', () => {
@@ -904,6 +953,32 @@ describe('MessageTools', () => {
 
       wrapper.unmount();
       expect(onLoadingChange).toHaveBeenNthCalledWith(2, false);
+    });
+  });
+
+  describe('more 溢出菜单', () => {
+    it('more 菜单项点击应转发给 onAction 且不进入 loading', async () => {
+      const onAction = vi.fn();
+      wrapper = mount(MessageTools, {
+        props: {
+          messageTools: [],
+          updateTools: [
+            {
+              id: 'more',
+              name: '更多',
+              menuItems: [
+                { id: 'copyRequestId', name: '复制请求ID' },
+                { id: 'agentObservation', name: 'Agent观测' },
+              ],
+            },
+          ],
+          onAction,
+        },
+      });
+
+      await wrapper.find('[data-tool-id="copyRequestId"]').trigger('click');
+      expect(onAction).toHaveBeenCalledWith({ id: 'copyRequestId', name: '复制请求ID' });
+      expect(wrapper.find('.ai-message-tools-container').classes()).not.toContain('is-loading');
     });
   });
 });

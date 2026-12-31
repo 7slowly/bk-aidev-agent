@@ -12,6 +12,7 @@ import httpx
 from aiohttp import web
 
 from ..builtin_mcp import BuiltinMCP, BuiltinRoute
+from ..tool_runtime import DiscoveryTracker
 from ...api.base import origin
 from ...exceptions import PlatformError
 
@@ -145,6 +146,7 @@ async def serve_mcp_routes(
     *,
     token_provider: Callable[[], str] | None = None,
     is_active: Callable[[], bool] | None = None,
+    discovery_tracker: DiscoveryTracker | None = None,
 ):
     destinations = {}
     paths = {}
@@ -153,7 +155,12 @@ async def serve_mcp_routes(
         key = secrets.token_urlsafe(24)
         paths[name] = "/" + key
         if isinstance(server, BuiltinRoute):
-            builtins[key] = BuiltinMCP(server, token_provider, is_active=is_active)
+            builtins[key] = BuiltinMCP(
+                server,
+                token_provider,
+                is_active=is_active,
+                discovery_tracker=discovery_tracker,
+            )
             continue
         origin(server["url"], allow_http=True, allow_local=False)
         raw_selected = server.get("selected_tools")
@@ -165,7 +172,7 @@ async def serve_mcp_routes(
             raise ValueError("invalid MCP selected_tools")
         destinations[key] = (
             server["url"],
-            server["headers"],
+            server.get("headers") or {},
             server.get("transport") == "sse",
             allowed_tools,
             False,
@@ -267,6 +274,7 @@ async def runtime_mcp_config(
     *,
     serve_routes=None,
     is_active: Callable[[], bool] | None = None,
+    discovery_tracker: DiscoveryTracker | None = None,
 ):
     if not routes:
         yield {}
@@ -278,7 +286,7 @@ async def runtime_mcp_config(
         if isinstance(server, BuiltinRoute):
             authorized[name] = server
             continue
-        headers = dict(server["headers"])
+        headers = dict(server.get("headers") or {})
         for key in headers:
             if key.lower() == "x-bkapi-authorization":
                 headers[key] = json.dumps({"access_token": initial_token})
@@ -290,5 +298,11 @@ async def runtime_mcp_config(
             async with serve_routes(authorized, client) as urls:
                 yield urls
         else:
-            async with serve_mcp_routes(authorized, client, token_provider=token_provider, is_active=is_active) as urls:
+            async with serve_mcp_routes(
+                authorized,
+                client,
+                token_provider=token_provider,
+                is_active=is_active,
+                discovery_tracker=discovery_tracker,
+            ) as urls:
                 yield urls

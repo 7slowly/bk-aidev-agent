@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -12,10 +13,13 @@ from opentelemetry import trace
 
 from ..api.base import origin
 from ..enums import EngineType
-from ..exceptions import PlatformError
+from ..exceptions import PlatformAPIError, PlatformError
 from ..packages.turn_model import SAFE_MODEL_CODE
 from ..protocols.models import Bundle, GenerationOptions, published_revision
-from ..telemetry.platform_otlp import PlatformTraceTarget, parse_platform_trace_target
+from ..telemetry.platform_otlp import (
+    PlatformTraceTarget,
+    parse_platform_trace_targets,
+)
 
 if TYPE_CHECKING:
     from ..api.bk_aidev import PlatformAPI
@@ -90,6 +94,7 @@ def knowledge_options(data: dict) -> tuple[dict, str]:
 
 logger = logging.getLogger(__name__)
 _STANDARD_PLATFORM_MODEL_ENGINES = frozenset({EngineType.HERMES, EngineType.OPENCODE, EngineType.PI})
+_DRAFT_CONFLICT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0)
 
 
 class PlatformConfigService:
@@ -98,6 +103,7 @@ class PlatformConfigService:
         self.settings = api.settings
         self.preview_config: dict | None = None
         self.trace_target: PlatformTraceTarget | None = None
+        self.trace_targets: tuple[PlatformTraceTarget, ...] = ()
 
     async def close(self) -> None:
         await self.api.close()
@@ -177,9 +183,30 @@ class PlatformConfigService:
             servers[code] = server
         return servers
 
-    async def _authorized_agent_info(self) -> dict:
+    async def _fetch_agent_info_with_retry(self, *, retry_draft_conflict: bool) -> dict:
         settings = self.settings
-        data = await self.api.agent_info(settings.agent_app_code, settings.version)
+        delays = _DRAFT_CONFLICT_RETRY_DELAYS if (retry_draft_conflict and settings.version == "draft") else ()
+        attempt = 0
+        while True:
+            try:
+                return await self.api.agent_info(settings.agent_app_code, settings.version)
+            except PlatformAPIError as exc:
+                if exc.status_code != 409 or exc.api_code not in (None, "ABORTED") or attempt >= len(delays):
+                    raise
+                delay = delays[attempt]
+                attempt += 1
+                logger.warning(
+                    "Agent Info draft conflict (HTTP 409); retrying in %.1fs (attempt=%d/%d, requested_generation=%s)",
+                    delay,
+                    attempt,
+                    len(delays),
+                    settings.generation,
+                )
+                await asyncio.sleep(delay)
+
+    async def _authorized_agent_info(self, *, retry_draft_conflict: bool = False) -> dict:
+        settings = self.settings
+        data = await self._fetch_agent_info_with_retry(retry_draft_conflict=retry_draft_conflict)
         if data.get("allowed_access") is not True:
             raise PlatformError("agent access is not authorized")
         if data.get("code") not in {settings.agent_code, settings.agent_app_code} or (
@@ -189,6 +216,11 @@ class PlatformConfigService:
         if settings.version == "draft" and settings.generation:
             actual_generation = data.get("config_generation")
             if type(actual_generation) is not int or actual_generation != settings.generation:
+                logger.warning(
+                    "Agent Info draft generation mismatch: requested_generation=%s current_generation=%s",
+                    settings.generation,
+                    actual_generation if type(actual_generation) is int else None,
+                )
                 raise PlatformError("Agent Info draft generation does not match the requested configuration")
         elif settings.generation and settings.source_revision == published_revision(
             settings.version, settings.generation
@@ -207,6 +239,27 @@ class PlatformConfigService:
             raise PlatformError("invalid fallback model code")
         return candidate
 
+    @staticmethod
+    def _vision_capabilities(model_data: Any, prompt_setting: Any = None) -> tuple[bool, str | None]:
+        """从 agent_info 的 model（或旧版 prompt_setting）读取主模型视觉能力与兜底视觉模型。"""
+        sources = [src for src in (model_data, prompt_setting) if isinstance(src, dict)]
+        support_vision = False
+        for src in sources:
+            support_upload = src.get("support_upload")
+            if isinstance(support_upload, dict) and "vision" in support_upload:
+                support_vision = bool(support_upload.get("vision"))
+                break
+        fallback_vision_model: str | None = None
+        for src in sources:
+            candidate = src.get("fallback_vision_model")
+            if isinstance(candidate, str) and candidate.strip():
+                cleaned = candidate.strip()
+                if not SAFE_MODEL_CODE.fullmatch(cleaned):
+                    raise PlatformError("invalid fallback vision model code")
+                fallback_vision_model = cleaned
+                break
+        return support_vision, fallback_vision_model
+
     async def draft_fallback(self, primary: str) -> str | None:
         # 单改备选模型不改变草稿世代。仅在主请求失败时查当前草稿，不能跨世代拼装配置。
         data = await self._authorized_agent_info()
@@ -218,7 +271,8 @@ class PlatformConfigService:
     async def fetch_agent_info(self) -> Bundle:
         settings = self.settings
         self.trace_target = None
-        data = await self._authorized_agent_info()
+        self.trace_targets = ()
+        data = await self._authorized_agent_info(retry_draft_conflict=True)
         prompt = self._parse_agent_info_prompt(data.get("prompt")) if settings.include_prompt else None
         servers = self._parse_agent_info_mcps(data.get("mcps"))
         names = list(servers) if settings.mcp_names is None else settings.mcp_names
@@ -250,13 +304,8 @@ class PlatformConfigService:
             selected_items = list(related)
         for item in selected_items:
             skill_id = int(item["id"]) if item.get("id") is not None else None
-            expected = (
-                settings.skill_versions.get(skill_id, item.get("version"))
-                if skill_id is not None
-                else item.get("version")
-            )
-            if not isinstance(expected, str) or not expected.strip():
-                raise PlatformError("Skill version must be explicit")
+            raw_version = settings.skill_versions.get(skill_id, "") if skill_id is not None else ""
+            expected = raw_version.strip() if isinstance(raw_version, str) else ""
             skills.append(
                 {
                     "id": skill_id,
@@ -267,9 +316,10 @@ class PlatformConfigService:
         model_code = None
         fallback_model = None
         options = GenerationOptions()
+        model_data = data.get("model") if isinstance(data.get("model"), dict) else {}
+        support_vision, fallback_vision_model = self._vision_capabilities(model_data, data.get("prompt_setting"))
         uses_standard_platform_model = settings.platform_model or settings.hermes_platform_model
         if settings.openclaw_model_provider or uses_standard_platform_model:
-            model_data = data.get("model") or {}
             model_code = model_data.get("llm_code") if isinstance(model_data, dict) else None
             valid_engine = (
                 (settings.engine == EngineType.OPENCLAW and not uses_standard_platform_model)
@@ -286,11 +336,31 @@ class PlatformConfigService:
                 raise PlatformError("invalid platform model code")
             fallback_model = self._fallback(model_data, model_code)
             options = GenerationOptions.model_validate(model_data)
-        self.trace_target = parse_platform_trace_target(data.get("otel_info"))
+        self.trace_targets = parse_platform_trace_targets(data.get("otel_info"))
+        self.trace_target = self.trace_targets[0] if self.trace_targets else None
         generation = data.get("config_generation") if data.get("runtime_mcp") is True else None
         if data.get("runtime_mcp") is True and (type(generation) is not int or generation < 1):
             raise PlatformError("runtime MCP requires a valid config generation")
         knowledge, summary = knowledge_options(data) if generation else ({}, "")
+        raw_agent_id = data.get("id")
+        if raw_agent_id is None:
+            raw_agent_id = data.get("agent_id")
+        if type(raw_agent_id) is int and raw_agent_id > 0:
+            agent_id = str(raw_agent_id)
+        elif isinstance(raw_agent_id, str) and raw_agent_id.strip():
+            agent_id = raw_agent_id.strip()
+        else:
+            agent_id = None
+        raw_agent_name = data.get("name") or data.get("agent_name")
+        agent_name = raw_agent_name.strip() if isinstance(raw_agent_name, str) and raw_agent_name.strip() else None
+        raw_agent_type = data.get("agent_type") or data.get("type")
+        agent_type = raw_agent_type.strip() if isinstance(raw_agent_type, str) and raw_agent_type.strip() else None
+        raw_catalogue = data.get("service_catalogue")
+        service_catalogue = raw_catalogue.strip() if isinstance(raw_catalogue, str) and raw_catalogue.strip() else None
+        raw_updated_by = data.get("updated_by")
+        updated_by = raw_updated_by.strip() if isinstance(raw_updated_by, str) and raw_updated_by.strip() else None
+        raw_description = data.get("description")
+        agent_description = raw_description.strip() if isinstance(raw_description, str) else None
         return Bundle(
             runtime_generation=generation,
             runtime_knowledge=knowledge,
@@ -300,9 +370,18 @@ class PlatformConfigService:
             else True,
             model_code=model_code,
             fallback_model=fallback_model,
+            support_vision=support_vision,
+            fallback_vision_model=fallback_vision_model,
             generation_options=options,
             agent_code=settings.agent_code,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            agent_type=agent_type,
+            service_catalogue=service_catalogue,
+            updated_by=updated_by,
+            agent_description=agent_description,
             version=settings.version,
+            framework_system_prompt=data.get("framework_system_prompt"),
             prompt=prompt,
             mcp_servers={name: self.prepare_mcp(servers[name]) for name in names},
             skills=skills,
@@ -312,6 +391,8 @@ class PlatformConfigService:
         settings = self.settings
         if self.preview_config is None:
             return await self.fetch_agent_info()
+        self.trace_target = None
+        self.trace_targets = ()
         data = self.preview_config
         if data.get("allowed_access") is not True:
             raise PlatformError("agent access is not authorized")
@@ -355,8 +436,12 @@ class PlatformConfigService:
                 raise PlatformError("platform model selection requires a bound model")
             if not SAFE_MODEL_CODE.fullmatch(model_code):
                 raise PlatformError("invalid platform model code")
+        prompt_setting = data.get("prompt_setting") if isinstance(data.get("prompt_setting"), dict) else {}
+        support_vision, fallback_vision_model = self._vision_capabilities(data.get("model"), prompt_setting)
         return Bundle(
             model_code=model_code,
+            support_vision=support_vision,
+            fallback_vision_model=fallback_vision_model,
             agent_code=settings.agent_code,
             version=settings.version,
             prompt=prompt if settings.include_prompt else None,
@@ -403,19 +488,28 @@ class PlatformConfigService:
         skill_id = skill.get("id")
         if not isinstance(skill_id, int) or skill_id <= 0:
             raise PlatformError("Skill id required for download")
-        detail = await self.api.download_bound_skill(skill_id, skill["version"], self.settings.version, span=span)
-        if any(detail.get(key) != skill[key] for key in ("id", "skill_code", "version")):
+        pinned_version = skill.get("version").strip() if isinstance(skill.get("version"), str) else ""
+        detail = await self.api.download_bound_skill(
+            skill_id, self.settings.version, span=span, version=pinned_version or None
+        )
+        if any(detail.get(key) != skill[key] for key in ("id", "skill_code")) or (
+            pinned_version and detail.get("version") != pinned_version
+        ):
             raise PlatformError("Skill download identity mismatch")
+        resolved_version = detail.get("version")
+        if isinstance(resolved_version, str) and resolved_version.strip():
+            skill["version"] = resolved_version.strip()
+        download_url = detail.get("download_url")
+        if isinstance(download_url, str) and download_url.strip():
+            content = await self.api.download_temporary_bytes(download_url.strip())
+            return self._verified_content(detail, content)
         encoded = detail.get("archive_base64")
-        limit = self.settings.max_download_bytes
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((limit + 2) // 3):
-            raise PlatformError("Skill archive missing or exceeds size limit")
+        if not isinstance(encoded, str) or not encoded:
+            raise PlatformError("Skill archive missing")
         try:
             content = base64.b64decode(encoded, validate=True)
         except ValueError:
             raise PlatformError("Invalid Skill archive encoding") from None
-        if len(content) > limit:
-            raise PlatformError("Skill download exceeds size limit")
         return self._verified_content(detail, content)
 
     async def download(self, skill: dict) -> bytes:

@@ -16,6 +16,7 @@ from ..acp import ACPRuntime
 from ...packages import handoff_v1
 from ...packages.storage import engine_writable_directory
 from ...services.builtin_mcp import BUILTIN_NAME, BuiltinRoute
+from ...services.tool_runtime import DiscoveryTracker
 from ...telemetry.hermes_model import AFFINITY_SCOPE, HermesModelReceiver, HermesModelSpans, hermes_model_receiver
 from ...telemetry.hermes_tools import HermesToolSpans
 from ...telemetry.startup import startup_span
@@ -33,18 +34,31 @@ class HermesTurn:
 
 
 class HermesACP(ACPRuntime):
+    phase_engine = "hermes"
+
     def __init__(self):
         self.receiver: HermesModelReceiver | None = None
         self.turns: dict[str, HermesTurn] = {}
+        self._discovery_tracker: DiscoveryTracker | None = None
+
+    def unrecovered_discovery_failure(self):
+        return self._discovery_tracker.unrecovered_failure() if self._discovery_tracker is not None else None
+
+    def mark_discovery_ready(self) -> None:
+        if self._discovery_tracker is not None:
+            self._discovery_tracker.mark_ready()
 
     @asynccontextmanager
     async def connect(self, settings, snapshot, cwd, env, start_acp):
         async with AsyncExitStack() as stack:
+            tracker = DiscoveryTracker(is_active=self.has_active_turn)
+            self._discovery_tracker = tracker
             urls = await stack.enter_async_context(
                 runtime_mcp_config(
                     snapshot.mcp_routes,
                     lambda: settings.access_token.get_secret_value(),
                     is_active=self.has_active_turn,
+                    discovery_tracker=tracker,
                 )
             )
             with startup_span(tracer, "hermes.home.prepare"):
@@ -69,26 +83,32 @@ class HermesACP(ACPRuntime):
                 env[SOCKET_ENV] = str(receiver.pathname)
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
             gateway = None
-            if settings.hermes_gateway_command:
-                env.pop("HERMES_TUI_GATEWAY_URL", None)
-                state = handoff_v1.current()
-                if state is not None and settings.config_source == "agent_info":
-                    if state.gateway is None:
-                        state.gateway = HermesGateway()
-                        state.stack.push_async_callback(state.gateway.close)
-                    gateway = await state.gateway.prepare(settings.hermes_gateway_command, home, cwd, env, snapshot)
-                else:
-                    if settings.config_source == "agent_info" and (home / "state.db").is_file():
-                        await refresh_prompts(settings.hermes_gateway_command[0], cwd, env)
-                    gateway = await stack.enter_async_context(
-                        managed_gateway(settings.hermes_gateway_command, home=home, cwd=cwd, environment=env)
-                    )
-            with startup_span(tracer, "hermes.acp.initialize"):
-                connection, process = await stack.enter_async_context(start_acp(env))
-            if gateway is not None:
-                if gateway.returncode is not None:
-                    raise RuntimeError("Hermes gateway exited before ACP registration")
-                await stack.enter_async_context(watch_gateway(gateway, process))
+            try:
+                if settings.hermes_gateway_command:
+                    env.pop("HERMES_TUI_GATEWAY_URL", None)
+                    state = handoff_v1.current()
+                    if state is not None and settings.config_source == "agent_info":
+                        if state.gateway is None:
+                            state.gateway = HermesGateway()
+                            state.stack.push_async_callback(state.gateway.close)
+                        gateway = await state.gateway.prepare(settings.hermes_gateway_command, home, cwd, env, snapshot)
+                    else:
+                        if settings.config_source == "agent_info" and (home / "state.db").is_file():
+                            await refresh_prompts(settings.hermes_gateway_command[0], cwd, env)
+                        gateway = await stack.enter_async_context(
+                            managed_gateway(settings.hermes_gateway_command, home=home, cwd=cwd, environment=env)
+                        )
+                with startup_span(tracer, "hermes.acp.initialize"):
+                    connection, process = await stack.enter_async_context(start_acp(env))
+                if gateway is not None:
+                    if gateway.returncode is not None:
+                        raise RuntimeError("Hermes gateway exited before ACP registration")
+                    await stack.enter_async_context(watch_gateway(gateway, process))
+            except Exception:
+                discovery_error = tracker.unrecovered_failure()
+                if discovery_error is not None:
+                    raise discovery_error from None
+                raise
             yield connection, process
 
     @staticmethod
@@ -132,6 +152,10 @@ class HermesACP(ACPRuntime):
             if self.turns.get(session) is active:
                 self.turns.pop(session)
 
+    def prompt_dispatched(self, session: str) -> None:
+        if active := self.turns.get(session):
+            active.model.prompt_dispatched()
+
     def observe_update(self, session, update):
         if active := self.turns.get(session):
             try:
@@ -149,7 +173,9 @@ class HermesACP(ACPRuntime):
     def _associate_affinity(self, session, affinity, started):
         active = self.turns.get(session)
         if active is not None and active.model.is_current(started):
-            active.affinity = affinity
+            if affinity is not None:
+                active.affinity = affinity
+            active.model.before_request(started)
 
     def trace_parent(self, session: str) -> context.Context | None:
         if turn := self.turns.get(session):

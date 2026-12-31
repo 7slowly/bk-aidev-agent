@@ -70,7 +70,8 @@ class Settings(BaseModel):
     include_prompt: bool = True
     download_origins: list[str] = Field(default_factory=list)
     mcp_auth_origins: list[str] = Field(default_factory=list)
-    max_download_bytes: int = Field(default=32 * 1024 * 1024, gt=0)
+    # 兼容历史配置字段：下载链路已取消大小限制，保留字段避免 extra="forbid" 拒绝旧配置。
+    max_download_bytes: int | None = Field(default=None, gt=0)
     max_pending_runs: int = Field(default=32, ge=1)
     poll_seconds: float = Field(default=60, ge=1)
     prompt_timeout: float = Field(default=300, gt=0)
@@ -147,9 +148,18 @@ class Bundle(BaseModel):
     runtime_generation: int | None = Field(default=None, strict=True, gt=0)
     generation_options: GenerationOptions = Field(default_factory=GenerationOptions)
     agent_code: str
+    agent_id: str | None = None
+    agent_name: str | None = None
+    agent_type: str | None = None
+    service_catalogue: str | None = None
+    updated_by: str | None = None
+    agent_description: str | None = None
     version: str
     model_code: str | None = None
     fallback_model: str | None = None
+    support_vision: bool = False
+    fallback_vision_model: str | None = None
+    framework_system_prompt: str | None = Field(default=None, repr=False)
     prompt: str | None = None
     mcp_servers: dict[str, dict[str, Any]] = Field(default_factory=dict, repr=False)
     skills: list[dict[str, Any]] = Field(default_factory=list, repr=False)

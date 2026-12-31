@@ -7,11 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from acp.schema import ToolCallProgress, ToolCallStart
 from aidev_agent_adapter.enums import EngineType
 from aidev_agent_adapter.protocols.models import Bundle, Settings
 from aidev_agent_adapter.runtimes.opencode.acp import OpenCodeACP
-from aidev_agent_adapter.runtimes.opencode.runner import _configure_proxy_profile
+from aidev_agent_adapter.runtimes.opencode.runner import OpenCodeLauncher, _configure_proxy_profile
 from aidev_agent_adapter.runtimes.opencode.spec import OpenCodeSpec
 from aidev_agent_adapter.services.config_sync import Snapshot
 from aidev_agent_adapter.services.proxies import CredentialStore, ModelRoute, serve_model_proxy
@@ -39,7 +40,8 @@ def _opencode_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_opencode_spec_renders_config_and_strips_mcp_headers(tmp_path):
+@pytest.mark.parametrize(("vision", "inputs"), [(True, ["text", "image"]), (False, ["text"])])
+def test_opencode_spec_renders_config_and_strips_mcp_headers(tmp_path, vision, inputs):
     settings = _opencode_settings(tmp_path)
     _configure_proxy_profile(settings, "http://127.0.0.1:43210/v1")
 
@@ -69,6 +71,7 @@ def test_opencode_spec_renders_config_and_strips_mcp_headers(tmp_path):
         agent_code="demo",
         version="draft",
         prompt="You are OpenCode.",
+        support_vision=vision,
         model_code="deepseek-v3",
         mcp_servers=rendered_mcp,
     )
@@ -79,14 +82,18 @@ def test_opencode_spec_renders_config_and_strips_mcp_headers(tmp_path):
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["$schema"] == "https://opencode.ai/config.json"
     assert cfg["permission"] == "allow"
+    assert cfg["autoupdate"] is False
     assert cfg["model"] == "bkaidev/deepseek-v3"
     assert cfg["providers"]["bkaidev"]["package"] == "@ai-sdk/openai-compatible"
     assert cfg["providers"]["bkaidev"]["settings"] == {
         "baseURL": "http://127.0.0.1:43210/v1",
         "apiKey": "local-proxy",
     }
-    assert cfg["providers"]["bkaidev"]["models"] == {"deepseek-v3": {"name": "deepseek-v3"}}
+    assert cfg["providers"]["bkaidev"]["models"] == {
+        "deepseek-v3": {"name": "deepseek-v3", "capabilities": {"input": inputs}}
+    }
     assert cfg["instructions"] == [str(final / "AGENTS.md")]
+    assert cfg["agents"]["title"] == {"disabled": True}
     assert cfg["skills"]["paths"] == [str(final / "skills")]
     assert cfg["mcp"]["servers"]["docs"] == {"type": "remote", "url": "https://mcp.example/v1"}
     assert "headers" not in cfg["mcp"]["servers"]["docs"]
@@ -178,10 +185,12 @@ async def test_opencode_acp_connect_rewrites_mcp_to_loopback_and_emits_tool_span
     finally:
         tool_spans_mod.trace.get_tracer = previous_get_tracer
 
-    tool_spans = [s for s in exporter.get_finished_spans() if s.name == "opencode.tool.execution"]
+    tool_spans = [s for s in exporter.get_finished_spans() if s.name == "tool.execution"]
     assert len(tool_spans) == 1
-    assert tool_spans[0].attributes["aidev.engine"] == "opencode"
-    assert tool_spans[0].attributes["gen_ai.tool.type"] == "read"
+    assert tool_spans[0].attributes["aidev.engine.code"] == "opencode"
+    assert tool_spans[0].attributes["gen_ai.operation.name"] == "execute_tool"
+    assert tool_spans[0].attributes["gen_ai.tool.type"] == "function"
+    assert tool_spans[0].attributes["aidev.tool.kind"] == "read"
     assert "gen_ai.tool.name" not in tool_spans[0].attributes
 
 
@@ -241,3 +250,72 @@ async def test_opencode_model_proxy_emits_span_normalizes_prefix_and_rotates_tok
     assert model_spans[0].attributes["aidev.engine"] == "opencode"
     assert model_spans[0].attributes["gen_ai.request.model"] == "deepseek-v3"
     assert model_spans[0].attributes["http.response.status_code"] == 200
+
+
+def test_opencode_offline_env_and_autoupdate_preserve_explicit_overrides(tmp_path):
+    launcher = OpenCodeLauncher()
+    default_settings = _opencode_settings(tmp_path)
+    launcher.configure_settings(default_settings)
+    assert default_settings.engine_env == {
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+        "DO_NOT_TRACK": "1",
+    }
+
+    override_settings = _opencode_settings(tmp_path)
+    override_settings.engine_env = {"OPENCODE_DISABLE_MODELS_FETCH": "0", "DO_NOT_TRACK": "0"}
+    override_settings.native_config.update(
+        autoupdate=True,
+        agents={"title": {"disabled": False}},
+        skills={"urls": ["https://example.test/skills"], "paths": ["custom"]},
+    )
+    launcher.configure_settings(override_settings)
+    _configure_proxy_profile(override_settings, "http://127.0.0.1:43210/v1")
+    assert override_settings.engine_env == {
+        "OPENCODE_DISABLE_MODELS_FETCH": "0",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+        "DO_NOT_TRACK": "0",
+    }
+
+    stage = tmp_path / "override-stage"
+    stage.mkdir()
+    bundle = Bundle(agent_code="demo", version="draft", prompt="", model_code="deepseek-v3")
+    OpenCodeSpec().render_config(stage, stage, override_settings, bundle, {}, shared=None)
+    cfg = json.loads((stage / "opencode.json").read_text(encoding="utf-8"))
+    assert cfg["autoupdate"] is True
+    assert cfg["agents"]["title"] == {"disabled": False}
+    assert cfg["skills"] == {"urls": ["https://example.test/skills"], "paths": ["custom", str(stage / "skills")]}
+
+
+@pytest.mark.parametrize("section", ["agent", "mode", "agents"])
+def test_title_override_and_skill_list_survive_render(tmp_path, section):
+    settings = _opencode_settings(tmp_path)
+    _configure_proxy_profile(settings, "http://127.0.0.1:43210/v1")
+    settings.native_config[section] = {"title": {"model": "custom"}}
+    settings.native_config["skills"] = ["custom", "https://example.test/skills"]
+    bundle = Bundle(agent_code="demo", version="draft", prompt="", model_code="demo")
+    OpenCodeSpec().render_config(tmp_path, tmp_path, settings, bundle, {}, shared=None)
+    cfg = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
+    assert cfg[section] == settings.native_config[section]
+    if section != "agents":
+        assert "title" not in cfg.get("agents", {})
+    assert cfg["skills"]["paths"] == ["custom", "https://example.test/skills", str(tmp_path / "skills")]
+
+
+@pytest.mark.parametrize(
+    ("agents", "expected"),
+    [
+        ({"build": {"model": "custom"}}, {"build": {"model": "custom"}, "title": {"disabled": True}}),
+        (None, None),
+        (["invalid"], ["invalid"]),
+    ],
+)
+def test_title_preserves_siblings_and_malformed_agents(tmp_path, agents, expected):
+    settings = _opencode_settings(tmp_path)
+    _configure_proxy_profile(settings, "http://127.0.0.1:43210/v1")
+    settings.native_config["agents"] = agents
+    bundle = Bundle(agent_code="demo", version="draft", prompt="", model_code="demo")
+    OpenCodeSpec().render_config(tmp_path, tmp_path, settings, bundle, {}, shared=None)
+    assert json.loads((tmp_path / "opencode.json").read_text())["agents"] == expected

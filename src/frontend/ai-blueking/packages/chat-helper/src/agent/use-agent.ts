@@ -57,6 +57,7 @@ import type { IMediatorModule } from '../mediator';
 import type { IInterruptMessage, IMessage, IMessageProperty, IUserMessage, IUserOperationPayload } from '../message/type';
 import type {
   IAgentInfo,
+  IAgentObservability,
   ILlmItem,
   ILlmListQuery,
   ISteerParams,
@@ -64,6 +65,8 @@ import type {
   ReasoningEffort,
   StreamMode,
 } from './type';
+import { isSessionSteerEnabled } from './capabilities';
+import { CLOSED_AGENT_OBSERVABILITY } from './observability';
 import { SessionStatus } from '../session/type';
 
 /** SSE 静默重连最大次数（退避总时长约 23s，落在后端 orphan grace ~30s 内） */
@@ -127,7 +130,7 @@ const generateMessageId = (): string => {
 
 export const STEER_RUN_ENDED_CODE = 'STEER_RUN_ENDED';
 export const STEER_HITL_BLOCKED_MESSAGE = 'Cannot continue steer fallback while an interrupt is pending';
-const STEER_FLOW_BLOCKED_MESSAGE = 'Flow agents do not support steering';
+export const STEER_BLOCKED_MESSAGE = 'Steering is not supported';
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -272,7 +275,8 @@ const buildChatCompletionData = ({
  */
 export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
   const info = ref<IAgentInfo | null>(null);
-  const isFlowAgent = () => info.value?.agentType === 'flow';
+  const observability = ref<IAgentObservability>({ ...CLOSED_AGENT_OBSERVABILITY });
+  const canSteer = () => isSessionSteerEnabled(info.value);
   const isInfoLoading = ref(false);
   const isChatting = ref(false);
   const models = ref<ILlmItem[]>([]);
@@ -473,6 +477,23 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
       })
       ['finally'](() => {
         isInfoLoading.value = false;
+      });
+  };
+
+  const getObservability = () => {
+    const request = mediator.http?.agent.getObservability();
+    if (!request) {
+      observability.value = { ...CLOSED_AGENT_OBSERVABILITY };
+      return Promise.resolve(observability.value);
+    }
+    return request
+      .then((res: IAgentObservability) => {
+        observability.value = res;
+        return res;
+      })
+      ['catch'](() => {
+        observability.value = { ...CLOSED_AGENT_OBSERVABILITY };
+        return observability.value;
       });
   };
 
@@ -1659,9 +1680,9 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
           }
         }
 
-        // 排队期间才确认是流程智能体时，也不能降级为新一轮对话。
-        if (isFlowAgent()) {
-          rejectFallbackTasks([head, ...siblingTasks], new Error(STEER_FLOW_BLOCKED_MESSAGE));
+        // 排队期间才确认当前智能体不支持改道时，也不能降级为新一轮对话。
+        if (!canSteer()) {
+          rejectFallbackTasks([head, ...siblingTasks], new Error(STEER_BLOCKED_MESSAGE));
           continue;
         }
         // 旧轮若以活跃 HITL 中断（用户提问/待审批）收尾，禁止绕过门控直接开无 resume 的 chat_completion
@@ -1872,9 +1893,9 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
       }
 
       // 等待 RUN_STARTED 时 agent/info/ 可能才返回，发出请求前再次确认。
-      if (isFlowAgent()) {
+      if (!canSteer()) {
         removePendingSteer(messageId);
-        throw new Error(STEER_FLOW_BLOCKED_MESSAGE);
+        throw new Error(STEER_BLOCKED_MESSAGE);
       }
 
       const data = buildChatCompletionData({
@@ -2033,7 +2054,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     url,
     config,
   }: ISteerParams): Promise<ISteerItem> => {
-    if (isFlowAgent()) throw new Error(STEER_FLOW_BLOCKED_MESSAGE);
+    if (!canSteer()) throw new Error(STEER_BLOCKED_MESSAGE);
     const messageId = generateMessageId();
     const item: ISteerItem = {
       messageId,
@@ -2084,6 +2105,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     // 重置状态（保留 manualAbort=true，避免 abort 异步 onDone 误触发重连；下次 streamRequest 会复位）
     usedProtocol = protocol || new AGUIProtocol();
     info.value = null;
+    observability.value = { ...CLOSED_AGENT_OBSERVABILITY };
     isInfoLoading.value = false;
     isChatting.value = false;
     models.value = [];
@@ -2097,6 +2119,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
 
   return {
     info,
+    observability,
     isInfoLoading,
     isChatting,
     models,
@@ -2110,6 +2133,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     abortChat,
     stopChat,
     getAgentInfo,
+    getObservability,
     getLlms,
     reset,
     pollResumeSession,

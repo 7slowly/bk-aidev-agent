@@ -53,6 +53,10 @@ _TOOL_KIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _INLINE_CTRL_RE = re.compile(r"[\r\n\t]+")
 
 
+class OpenClawAttachmentsUnsupportedError(RuntimeError):
+    """当前 OpenClaw Gateway 不支持 chat.send 图片 attachments，调用方可回落到视觉模型图转文。"""
+
+
 class _TransportHandle:
     """兼容 Adapter._reset_dead_connection 对子进程 returncode 的检查接口。"""
 
@@ -132,11 +136,44 @@ def _extract_prompt_text(prompt_blocks: list[Any]) -> str:
         if isinstance(block, dict):
             if block.get("type") == "text" and isinstance(block.get("text"), str):
                 parts.append(block["text"])
-        else:
+        elif getattr(block, "type", None) in (None, "text"):
             text = getattr(block, "text", None)
             if isinstance(text, str):
                 parts.append(text)
     return "\n".join(parts)
+
+
+def _extract_prompt_attachments(prompt_blocks: list[Any]) -> list[dict[str, str]]:
+    attachments: list[dict[str, str]] = []
+    for block in prompt_blocks:
+        if isinstance(block, dict):
+            if block.get("type") != "image":
+                continue
+            data = block.get("data")
+            mime = block.get("mimeType") or block.get("mime_type") or "image/png"
+        else:
+            if getattr(block, "type", None) != "image":
+                continue
+            data = getattr(block, "data", None)
+            mime = getattr(block, "mime_type", None) or getattr(block, "mimeType", None) or "image/png"
+        if isinstance(data, str) and data and isinstance(mime, str) and mime:
+            attachments.append({"type": "image", "mimeType": mime, "content": data})
+    return attachments
+
+
+def _is_attachments_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "attachment",
+            "additional properties",
+            "unknown field",
+            "unexpected property",
+            "unsupported",
+            "invalid params",
+        )
+    )
 
 
 def _merge_chat_stream_message(existing: dict[str, Any] | None, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -419,6 +456,7 @@ class OpenClawGatewayClient:
         if session is None:
             raise RuntimeError(f"Session {session_id} not found")
         raw_text = _extract_prompt_text(prompt)
+        attachments = _extract_prompt_attachments(prompt)
         message = f"[Working directory: {session.cwd}]\n\n{raw_text}"
         if len(message.encode("utf-8")) > MAX_PROMPT_BYTES:
             raise ValueError("Prompt exceeds maximum allowed size")
@@ -439,13 +477,20 @@ class OpenClawGatewayClient:
             "message": message,
             "idempotencyKey": idempotency_key,
         }
+        if attachments:
+            params["attachments"] = attachments
         try:
-            ack = await self._request(
-                "chat.send",
-                params,
-                traceparent=effective_traceparent if isinstance(effective_traceparent, str) else None,
-                timeout=None,
-            )
+            try:
+                ack = await self._request(
+                    "chat.send",
+                    params,
+                    traceparent=effective_traceparent if isinstance(effective_traceparent, str) else None,
+                    timeout=None,
+                )
+            except RuntimeError as exc:
+                if attachments and _is_attachments_unsupported_error(exc):
+                    raise OpenClawAttachmentsUnsupportedError(str(exc)) from exc
+                raise
             status = str(ack.get("status") or "").strip().lower() if isinstance(ack, dict) else ""
             if status == "ok":
                 self._resolve_turn(turn, PromptResponse(stop_reason="end_turn"))
@@ -463,24 +508,27 @@ class OpenClawGatewayClient:
             if turn.future.done() and not turn.future.cancelled():
                 turn.future.exception()
 
-    async def _send_abort(self, turn: _PendingTurn, *, timeout: float = 5.0) -> None:
+    async def _send_abort(self, turn: _PendingTurn, *, timeout: float = 5.0) -> bool:
         if turn.abort_sent or self._ws is None or self._closed or self.process_handle.returncode is not None:
-            return
+            return False
         turn.abort_sent = True
         with suppress(Exception):
-            await self._request(
+            result = await self._request(
                 "chat.abort",
                 {"sessionKey": turn.session_key, "runId": turn.idempotency_key},
                 timeout=timeout,
             )
+            return result.get("aborted") is True
+        return False
 
-    async def cancel(self, *, session_id: str) -> None:
+    async def cancel(self, *, session_id: str) -> bool:
         session = self._sessions.get(session_id)
         turn = self._pending_turns.get(session_id)
         if session is None or turn is None:
-            return
+            return False
         self._resolve_turn(turn, PromptResponse(stop_reason="cancelled"))
-        await self._send_abort(turn, timeout=5.0)
+        # 本地结束 future 只用于唤醒 prompt，不能替代服务端终止回执。
+        return await self._send_abort(turn, timeout=5.0)
 
     def _resolve_turn(self, turn: _PendingTurn, response: PromptResponse) -> None:
         if self._pending_turns.get(turn.session_id) is turn:
@@ -665,6 +713,7 @@ class OpenClawGatewayClient:
                 status="in_progress",
                 raw_input=args,
                 kind=_infer_tool_kind(name),
+                field_meta={"toolName": name} if name else None,
             )
             await self._on_update(turn.session_id, update)
         elif phase in {"update", "result"}:
@@ -679,6 +728,7 @@ class OpenClawGatewayClient:
                 status=status,
                 raw_output=raw_output,
                 content=_extract_tool_call_content(raw_output),
+                field_meta={"partial": True} if phase == "update" else None,
             )
             await self._on_update(turn.session_id, update)
 

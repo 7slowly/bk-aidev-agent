@@ -23,7 +23,7 @@ import type {
 } from '../types';
 import type { IAgentInfo, ILlmItem, ISession } from '@blueking/chat-helper';
 import type { RenderMode, TagSchema } from '@blueking/chat-x';
-import type { AiSizeMode, IModelOption, IToolBtn, Message, MessageSlotProps } from '@blueking/chat-x';
+import type { AiSizeMode, IModelOption, IToolBtn, Message, MessageSlotProps, MessageToolsConfig } from '@blueking/chat-x';
 import type { TippyOptions } from 'vue-tippy';
 
 /**
@@ -159,7 +159,7 @@ export interface ChatBotProps {
   // === 功能开关 ===
   /** 是否启用消息选择 */
   enableSelection?: boolean;
-  /** 是否允许生成中回车提交改道指令（默认 true）。关闭时或智能体类型为 flow 时，生成中仅可停止。 */
+  /** 是否允许生成中回车提交改道指令（默认 true）。与 agent/info `session_steer` 取与；关闭时生成中仅可停止。 */
   enableSteer?: boolean;
   /**
    * 是否启用所有轮次消息的顶层折叠及过程状态栏（默认 true，与 ChatContainer 一致）
@@ -258,10 +258,10 @@ export interface ChatBotProps {
   skills?: IHostSkillItem[];
 
   /**
-   * 自定义 AI 消息反馈工具组（like/unlike/delete 一排）
-   * 合并规则同 messageTools
+   * 自定义 AI 消息反馈工具组，可传数组或按助手消息组返回数组的函数。
+   * 按 id 与内置项合并，更多菜单由小鲸根据当前消息组追加。
    */
-  updateTools?: IToolBtn[];
+  updateTools?: MessageToolsConfig;
 
   // === 基础配置 ===
   /**

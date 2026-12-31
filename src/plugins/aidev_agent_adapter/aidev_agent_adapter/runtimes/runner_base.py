@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import uuid
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,24 @@ logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 _PROPAGATOR = TraceContextTextMapPropagator()
 _TLS_CA_ENV_VARS = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
+_CURRENT_STAGE: ContextVar[list[str] | None] = ContextVar("adapter_reload_stage", default=None)
+
+
+def _set_stage(name: str) -> None:
+    holder = _CURRENT_STAGE.get()
+    if holder is not None:
+        holder[0] = name
+
+
+def _error_http_status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if type(status) is int:
+        return status
+    diagnostic_status = getattr(getattr(exc, "diagnostic", None), "http_status", None)
+    if type(diagnostic_status) is int:
+        return diagnostic_status
+    response_status = getattr(getattr(exc, "response", None), "status_code", None)
+    return response_status if type(response_status) is int else None
 
 
 @dataclass(frozen=True)
@@ -45,6 +64,13 @@ class Prepared:
     snapshot: Snapshot
     trace_target: PlatformTraceTarget | None
     checkpoint: Path | None = None
+    trace_targets: tuple[PlatformTraceTarget, ...] = ()
+
+    @property
+    def effective_trace_targets(self) -> tuple[PlatformTraceTarget, ...]:
+        if self.trace_targets:
+            return self.trace_targets
+        return (self.trace_target,) if self.trace_target is not None else ()
 
 
 class BaseRuntimeRunner(RuntimeLauncher):
@@ -79,9 +105,9 @@ class BaseRuntimeRunner(RuntimeLauncher):
 
     def configure_telemetry(self, settings: Settings, prompt: str | None):
         if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
-            return configure_adapter_otel()
+            return configure_adapter_otel(settings.agent_app_code)
         if prompt is None or self.uses_platform_model(settings):
-            return configure_relay_otel()
+            return configure_relay_otel(settings.agent_app_code)
         return None
 
     def prepare_environment(self, settings: Settings, binary: str) -> None:
@@ -124,6 +150,7 @@ class BaseRuntimeRunner(RuntimeLauncher):
         checkpoint: Path | None = None,
         restore: Prepared | None = None,
     ) -> Prepared:
+        _set_stage("config_restore" if restore is not None else "config_sync")
         with progress.phase("adapter.config.sync"), startup_span(self.get_tracer(), "adapter.config.sync") as span:
             self.before_config_sync(settings, span)
             client = self.create_platform_client(settings)
@@ -137,9 +164,11 @@ class BaseRuntimeRunner(RuntimeLauncher):
                         if checkpoint is not None and settings.source_revision
                         else None
                     )
-                    return Prepared(snapshot, getattr(client, "trace_target", None), captured)
+                    trace_targets = tuple(getattr(client, "trace_targets", ()) or ())
+                    trace_target = trace_targets[0] if trace_targets else getattr(client, "trace_target", None)
+                    return Prepared(snapshot, trace_target, captured, trace_targets=trace_targets)
                 snapshot = synchronizer.restore_applied(restore.snapshot, restore.checkpoint)
-                return Prepared(snapshot, restore.trace_target, restore.checkpoint)
+                return Prepared(snapshot, restore.trace_target, restore.checkpoint, trace_targets=restore.trace_targets)
             finally:
                 await client.close()
 
@@ -152,18 +181,21 @@ class BaseRuntimeRunner(RuntimeLauncher):
     ) -> ModelRoute | None:
         if not snapshot.model_code:
             raise ValueError(f"{self.display_name} requires a bound platform model")
-        trace_parent = getattr(adapter, "trace_parent", None) or getattr(
-            getattr(adapter, "runtime", None), "trace_parent", None
-        )
+        runtime = getattr(adapter, "runtime", None)
+        trace_parent = getattr(adapter, "trace_parent", None) or getattr(runtime, "trace_parent", None)
+        model_parent = getattr(adapter, "model_parent", None) or getattr(runtime, "model_parent", None)
         return ModelRoute(
             settings=settings,
             model=snapshot.model_code,
             trace_parent=trace_parent,
+            model_parent=model_parent,
             token_provider=store,
             extra_headers={"X-Model-Name": snapshot.model_code},
             fallback_model=snapshot.fallback_model,
             generation_options=snapshot.generation_options,
             span_name=self.model_span_name,
+            agent_id=snapshot.agent_id,
+            agent_name=snapshot.agent_name,
         )
 
     async def after_snapshot_prepared(
@@ -191,14 +223,22 @@ class BaseRuntimeRunner(RuntimeLauncher):
         settings: Settings,
         daemon_ready_ms: int | None,
     ) -> int:
+        _set_stage("adapter_ready")
         if daemon_ready_ms is not None:
             return daemon_ready_ms
         started = asyncio.get_running_loop().time()
-        async with asyncio.timeout(self.ready_timeout):
-            if self.prewarm_sessions:
-                await adapter.ready(prewarm_sessions=True)
-            else:
-                await adapter.ready()
+        try:
+            async with asyncio.timeout(self.ready_timeout):
+                if self.prewarm_sessions:
+                    await adapter.ready(prewarm_sessions=True)
+                else:
+                    await adapter.ready()
+        except Exception:
+            finder = getattr(adapter, "unrecovered_discovery_failure", None)
+            discovery_error = finder() if callable(finder) else None
+            if discovery_error is not None:
+                raise discovery_error from None
+            raise
         return round((asyncio.get_running_loop().time() - started) * 1000)
 
     async def serve_resident(
@@ -210,6 +250,7 @@ class BaseRuntimeRunner(RuntimeLauncher):
         startup_trace: dict[str, str],
         on_credential_refresh,
     ) -> dict | None:
+        _set_stage("runner_connect")
         ticket: Path | SecretStr = load_runner_ticket() or Path(os.environ["CHANNEL_RUNNER_TICKET_FILE"])
         return await serve_runner(
             adapter,
@@ -244,7 +285,7 @@ class BaseRuntimeRunner(RuntimeLauncher):
         snapshot = prepared.snapshot
         store = credential_store or CredentialStore(settings.access_token.get_secret_value())
         async with AsyncExitStack() as stack:
-            await stack.enter_async_context(platform_engine_export(prepared.trace_target))
+            await stack.enter_async_context(platform_engine_export(prepared.effective_trace_targets))
             adapter = await stack.enter_async_context(self.create_adapter(settings, snapshot))
             if proxy is not None:
                 route = self.build_model_route(settings, snapshot, adapter, store)
@@ -348,9 +389,11 @@ class BaseRuntimeRunner(RuntimeLauncher):
         generation_fn=None,
     ) -> None:
         store = credential_store or CredentialStore(settings.access_token.get_secret_value())
-        receipt: dict = {}
+        proof = os.environ.pop("AIDEV_RELOAD_PROOF", None)
+        receipt: dict = {"reload_proof": proof} if proof else {}
         previous: tuple[Settings, dict | None] | None = None
         applied: Prepared | None = None
+        failed_requested_generation: int | None = None
         carrier = {
             field: os.environ[name]
             for field, name in (
@@ -372,6 +415,8 @@ class BaseRuntimeRunner(RuntimeLauncher):
                     extra_kwargs["model_proxy"] = model_proxy
                 if credential_store is not None:
                     extra_kwargs["credential_store"] = store
+                stage_holder = ["unknown"]
+                stage_token = _CURRENT_STAGE.set(stage_holder)
                 try:
                     change, applied = await generation_fn(
                         settings,
@@ -384,7 +429,11 @@ class BaseRuntimeRunner(RuntimeLauncher):
                         restore=applied if receipt.get("reload_failed") else None,
                         **extra_kwargs,
                     )
-                except RestartAdapter:
+                except RestartAdapter as restart:
+                    if restart.reload:
+                        _, _, restart.settings, _ = self.apply_reload_change(
+                            settings, preview, restart.reload, store, model_proxy
+                        )
                     raise
                 except Exception as exc:
                     if (
@@ -393,14 +442,39 @@ class BaseRuntimeRunner(RuntimeLauncher):
                         or not receipt.get("reload_proof")
                         or receipt.get("reload_failed")
                     ):
+                        if receipt.get("reload_failed"):
+                            logger.warning(
+                                "Configuration rollback failed; exiting adapter: "
+                                "stage=%s error=%s status=%s api_code=%s "
+                                "requested_generation=%s applied_generation=%s",
+                                stage_holder[0],
+                                type(exc).__name__,
+                                _error_http_status(exc),
+                                getattr(exc, "api_code", None),
+                                failed_requested_generation,
+                                settings.generation,
+                            )
                         raise
-                    logger.warning("Configuration reload failed; restoring previous snapshot: %s", type(exc).__name__)
+                    failed_requested_generation = settings.generation
+                    logger.warning(
+                        "Configuration reload failed; restoring previous snapshot: %s "
+                        "(stage=%s, status=%s, api_code=%s, requested_generation=%s, applied_generation=%s)",
+                        type(exc).__name__,
+                        stage_holder[0],
+                        _error_http_status(exc),
+                        getattr(exc, "api_code", None),
+                        settings.generation,
+                        previous[0].generation,
+                    )
                     settings, preview = previous
                     if store.token:
                         settings = settings.model_copy(update={"access_token": SecretStr(store.token)})
                     previous = None
                     receipt["reload_failed"] = True
                     continue
+                finally:
+                    _CURRENT_STAGE.reset(stage_token)
+                failed_requested_generation = None
                 if change is None:
                     return
                 carrier = {field: change[field] for field in ("traceparent", "tracestate") if field in change}
@@ -450,7 +524,9 @@ class BaseRuntimeRunner(RuntimeLauncher):
         async with AsyncExitStack() as stack:
             for provider in otel_providers or ():
                 stack.callback(provider.shutdown)
-            await stack.enter_async_context(extra_otel_export(extra_otel_targets, provider=tracer_provider))
+            await stack.enter_async_context(
+                extra_otel_export(extra_otel_targets, provider=tracer_provider, app_code=settings.agent_app_code)
+            )
             proxy = await self.setup_model_proxy(stack, settings)
             await self.setup_runtime_services(stack, settings, prompt)
             credential_store = CredentialStore(settings.access_token.get_secret_value())

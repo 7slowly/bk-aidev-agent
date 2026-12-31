@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _RETRY_SECONDS = 30
 _EXPORT_TIMEOUT_SECONDS = 3
 _MAX_RESPONSE_BYTES = 64 * 1024
-_MAX_EXTRA_TARGETS = 4
+_MAX_EXTRA_TARGETS = 8
 _MAX_TARGET_FIELD_LENGTH = 512
 _GRPC_SCHEMES = frozenset({"", "http", "https", "grpc", "grpcs"})
 _HTTP_SCHEMES = frozenset({"http", "https"})
@@ -48,13 +48,23 @@ class PlatformTraceTarget:
     endpoint: str = field(repr=False)
     token: str = field(repr=False)
     protocol: str
+    capture_content: bool = False
 
 
 def target_identity(target: PlatformTraceTarget) -> tuple[str, str, str]:
-    return (target.endpoint.rstrip("/"), target.protocol, target.token)
+    endpoint = target.endpoint.rstrip("/")
+    if target.protocol == "http" and not endpoint.endswith("/v1/traces"):
+        endpoint += "/v1/traces"
+    return (endpoint, target.protocol, target.token)
 
 
-def _validate_trace_target(endpoint: object, token: object, protocol: object) -> PlatformTraceTarget | None:
+def _validate_trace_target(
+    endpoint: object,
+    token: object,
+    protocol: object,
+    *,
+    capture_content: object = False,
+) -> PlatformTraceTarget | None:
     if not isinstance(endpoint, str) or not isinstance(token, str) or not isinstance(protocol, str):
         return None
     endpoint = endpoint.strip()
@@ -87,21 +97,60 @@ def _validate_trace_target(endpoint: object, token: object, protocol: object) ->
         or _is_blocked_local_host(parsed.hostname, allow_loopback=True)
     ):
         return None
-    return PlatformTraceTarget(endpoint, token, protocol_norm)
+    return PlatformTraceTarget(
+        endpoint,
+        token,
+        protocol_norm,
+        capture_content=capture_content is True,
+    )
 
 
-def parse_platform_trace_target(raw: object) -> PlatformTraceTarget | None:
-    """The platform sends base64 JSON, not encrypted data. Ignore absent or invalid telemetry settings."""
+def parse_platform_trace_targets(raw: object) -> tuple[PlatformTraceTarget, ...]:
+    """Parse base64 JSON `otel_info` (single target or list/targets array). Ignore absent or invalid entries."""
     if not isinstance(raw, str) or not raw or len(raw) > 16384:
-        return None
+        return ()
     try:
         info = json.loads(base64.b64decode(raw, validate=True))
     except (ValueError, UnicodeError, binascii.Error, RecursionError):
-        return None
-    if not isinstance(info, dict):
-        return None
-    protocol = os.environ.get("BKAI_AGENT_OTEL_EXPORTER_TYPE", "grpc")
-    return _validate_trace_target(info.get("otel_url"), info.get("otel_token"), protocol)
+        return ()
+    default_protocol = os.environ.get("BKAI_AGENT_OTEL_EXPORTER_TYPE", "grpc")
+    candidates: list[dict[str, object]] = []
+    if isinstance(info, list):
+        candidates = [item for item in info if isinstance(item, dict)]
+    elif isinstance(info, dict):
+        if info.get("otel_url") or info.get("endpoint") or info.get("url"):
+            candidates.append(info)
+        nested = info.get("targets")
+        if isinstance(nested, list):
+            candidates.extend(item for item in nested if isinstance(item, dict))
+    else:
+        return ()
+
+    targets: list[PlatformTraceTarget] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in candidates:
+        target = _validate_trace_target(
+            item.get("otel_url") or item.get("endpoint") or item.get("url"),
+            item.get("otel_token") or item.get("token"),
+            item.get("protocol") or item.get("exporter_type") or default_protocol,
+            capture_content=item.get("capture_content") is True,
+        )
+        if target is None:
+            continue
+        identity = target_identity(target)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        targets.append(target)
+        if len(targets) >= _MAX_EXTRA_TARGETS:
+            break
+    return tuple(targets)
+
+
+def parse_platform_trace_target(raw: object) -> PlatformTraceTarget | None:
+    """Return the primary platform trace target from base64 JSON `otel_info`, if valid."""
+    targets = parse_platform_trace_targets(raw)
+    return targets[0] if targets else None
 
 
 def parse_extra_trace_targets(raw: object) -> tuple[PlatformTraceTarget, ...]:
@@ -123,6 +172,7 @@ def parse_extra_trace_targets(raw: object) -> tuple[PlatformTraceTarget, ...]:
             item.get("endpoint") or item.get("url"),
             item.get("token"),
             item.get("protocol") or item.get("exporter_type") or "grpc",
+            capture_content=item.get("capture_content") is True,
         )
         if target is None:
             continue

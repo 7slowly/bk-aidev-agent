@@ -40,7 +40,7 @@
 | `/guide/core-features/model-selection` | `model-selection.md` | 模型选择（≥ v2.2.2）：`enableModelSelect`、`models`、`ModelSelectionManager`、跟随 session、写回、`GET llms/`；思考深度 `property.reasoning` / `effectiveReasoningEffort` / 每轮 `reasoning_effort`；档位 `none` 回显「关闭思考」（≥ v3.1.1）；下拉默认 `bottom-end`（≥ v3.1.1）；上传入口常驻，不跟 `support_vision`；`description` hover 气泡 |
 | `/guide/core-features/sharing` | `sharing.md` | 分享；`confirm-share` 的 `source`、自定义 `triggerSelection` |
 | `/guide/core-features/custom-message-rendering` | `custom-message-rendering.md` | `custom-component` 块 |
-| `/guide/core-features/side-render-customization` | `side-render-customization.md` | 侧栏 Tab `getSideRenderComponent` 等（≥ v2.1.4-beta.7）；chat-x 3.0.0 起内建「执行情况」Tab 已下线，`executionTabVisible` 不再生效；常驻默认 Tab 为「文件产物」（`loadOnSelect: false` 不走业务渲染器）；侧栏固定右侧 + 嵌入模式须业务 Header。示例页按 3.2.0-beta.2 |
+| `/guide/core-features/side-render-customization` | `side-render-customization.md` | 侧栏 Tab `getSideRenderComponent` 等（≥ v2.1.4-beta.7）；chat-x 3.0.0 起内建「执行情况」Tab 已下线，`executionTabVisible` 不再生效；常驻默认 Tab 为「文件产物」（`loadOnSelect: false` 不走业务渲染器）；侧栏固定右侧 + 嵌入模式须业务 Header |
 | `/guide/core-features/ui-customization` | `ui-customization.md` | 主题、布局；`#welcome` 插槽、`#headerLeft` / `#headerActions`（≥ v2.2.4）、`messageTools`/`updateTools`（生成中可复制 ≥ v3.1.1）；动态 placeholder（≥ v2.2.4）；`size` / `timezone`（≥ v2.2.3）；`minWidth`（≥ v3.1.1）；Nimbus `nimbusSize` / `nimbusPosition` |
 | `/guide/core-features/skill-guide` | `skill-guide.md` | AIDev Skill 市场指引 |
 
@@ -70,7 +70,9 @@
 
 欢迎区 / 消息工具栏扩展落点：指南 `ui-customization.md`（`#welcome`、`messageTools`/`updateTools`）、`sharing.md`（`confirm-share` + `source`、`agent-action`）；API 同步 `api/ai-blueking/chatbot.md`、`aiblueking.md`、`types.md`。
 
-分支会话 fork 落点：指南 `session-management.md`（创建分支、分隔线切回、来源已删除）；API `api/ai-blueking/chatbot.md`、`aiblueking.md`（`fork` 为内置工具、隐藏 `{ id: 'fork', hidden: true }`、`session-switched`），`api/chat-helper/sdk.md`（`session.forkSession` / `http.session.forkSession`、`IMessageForkInfo`），`api/chat-x/components.md`（`onForkSourceClick`、`MessageForkInfo`）。changelog 写入「新功能：分支会话」。
+生成中发送落点：指南 `chat-interaction.md`，API `api/ai-blueking/chatbot.md`、`aiblueking.md`。说明 `enableSteer` 和 `capabilities.session_steer` 同时允许时，输入框、`sendMessage()`、快捷表单、`sendShortcut()` 才可改道；禁止时不另起普通对话。仅在缺少明确布尔值时回退到 `flow` 默认关闭。
+
+分支会话 fork 落点：指南 `session-management.md`（创建分支、分隔线切回、来源已删除）；API `api/ai-blueking/chatbot.md`、`aiblueking.md`（`session_fork` 控制创建，补查消息 ID 后复核能力和来源会话，不影响分隔线切回），`api/chat-helper/sdk.md`（`session.forkSession` / `http.session.forkSession`、`IMessageForkInfo`），`api/chat-x/components.md`（`onForkSourceClick`、`MessageForkInfo`）。
 
 Header 插槽 `#headerLeft` / `#headerActions` 落点：指南 `ui-customization.md`；API `api/ai-blueking/aiblueking.md` Slots 表（仅 AIBlueking）。
 
@@ -132,9 +134,9 @@ Header 插槽 `#headerLeft` / `#headerActions` 落点：指南 `ui-customization
 
 - `themeConfig.nav` — 顶栏
 - `themeConfig.sidebar["/guide/"]` 等 — 侧栏（**新指南页必改**）
-- 顶栏版本下拉读 `changelog.md` 首条 `## vX.Y.Z`（`utils/resolve-changelog-version.js`）
+- 顶栏和版本徽标读取演示依赖版本（`utils/resolve-sdk-version.js`）
 
-演示依赖：`src/frontend/web/package.json` 中 `@blueking/ai-blueking` / `chat-x` / `chat-helper` 对齐已发布的 `3.2.0-beta.2`。
+演示依赖：`src/frontend/web/package.json` 中 `@blueking/ai-blueking` / `chat-x` / `chat-helper` 由发布表单锁定为同一精确版本。
 
 ## 源码对照（写文档前建议阅读）
 
