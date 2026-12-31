@@ -22,6 +22,8 @@ class MemoryPromptMiddleware:
 
     def _tool_guidance(self) -> str:
         """按运行态读写权限生成简洁的工具使用指引。"""
+        if not getattr(self.runtime, "can_read", True):
+            return "仅在用户明确要求时调用 memory_save 新增个人记忆。"
         if getattr(self.runtime, "read_only", False):
             return (
                 "如需更多细节，可按需调用 memory_search（语义与关键词检索）或 memory_read（按 memory_id 精读完整详情）。"
@@ -31,9 +33,9 @@ class MemoryPromptMiddleware:
             "如需更多细节，可按需调用 memory_search（检索）、memory_browse（按目录 node_id 与 cursor 浏览）"
             "或 memory_read（按 memory_id 精读详情）；明确要求保存或更新个人记忆时调用 memory_save"
             "（更新已有记忆传 replace_memory_id，项目专属配置、资料或经验用 fact 或 experience 并传 share_scope='local'，"
-            "通用画像和个人记忆默认按宿主策略保存，用户明确要求跨助手共享且宿主允许时传 share_scope='shared'），"
+            "通用画像和个人记忆默认按宿主策略保存，工作台明确要求跨项目共享时传 share_scope='shared'），"
             "要求删除个人记忆时调用 memory_forget。"
-            "团队记忆（助手团队 / 空间团队等）仅可读，不可在对话中修改或覆盖。"
+            "库内团队记忆仅可读，不可在对话中修改或覆盖。"
         )
 
     def _inject_context(self, ctx: ProcessorContext, prepared: dict[str, Any]) -> None:

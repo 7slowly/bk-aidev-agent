@@ -39,6 +39,8 @@ class WriteTicket:
             "extracted" if command.is_auto_extract else "explicit",
             scope.tenant_id,
             scope_key,
+            scope.caller_app_id,
+            scope.user_id,
             scope.actor_id,
             command.idempotency_key,
         )

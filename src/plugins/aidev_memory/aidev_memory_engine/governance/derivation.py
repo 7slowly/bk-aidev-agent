@@ -155,6 +155,7 @@ class MemoryDerivationService:
                 raise ValidationError("手动派生仅允许选择源记忆（layer=source）作为支撑依据")
             if invalidate_sources:
                 assert_can_mutate_record(rec, scope)
+        scope.resolve_derivation_target(ordered, ())
         return dedup_ids, ordered
 
     @staticmethod

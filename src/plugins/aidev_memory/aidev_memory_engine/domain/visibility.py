@@ -49,7 +49,7 @@ def assert_can_mutate_record(record: MemoryItem, scope: MemoryScope) -> None:
             raise RecordReadOnlyError("团队共享记忆在对话运行态仅支持只读召回，禁止修改或删除")
         raise MemoryNotFoundError("记忆不存在或无权访问")
 
-    if record.scope_key in scope.writable_personal_scope_keys:
+    if record.scope_key in scope.read_scope_map and record.scope_key in scope.writable_personal_scope_keys:
         return
     if record.scope_key in scope.read_scope_map:
         raise RecordReadOnlyError("当前作用域对该记忆仅具备只读权限")
@@ -66,6 +66,8 @@ def resolve_governance_target(
     scope.require_scope("memory:write")
     clean_ns = str(namespace or "").strip()
     if team:
+        if scope.team_append_only:
+            raise PermissionDeniedError("仅允许新增团队记忆")
         return scope.resolve_team_write_target(clean_ns)
     if clean_ns:
         for target in scope.write_targets.values():

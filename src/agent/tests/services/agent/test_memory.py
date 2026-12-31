@@ -5,8 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
-from langchain_core.messages import HumanMessage
-
 from aidev_agent.config import settings
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.packages.resource_manager.base import BaseResourceManager
@@ -18,6 +16,7 @@ from aidev_agent.services.agent.memory import (
     reset_memory_runtime_caches,
     session_date,
 )
+from langchain_core.messages import AIMessage, HumanMessage
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
@@ -419,3 +418,19 @@ def test_team_directory_is_reloaded_after_access_changes():
     assert runtime.prepare(state)["memory"]["catalog_text"] == ""
     assert runtime.prepared_context(prepared) is None
     assert build().prepare(state)["memory"]["catalog_text"] == ""
+
+
+def test_independent_read_save_and_learning(manager):
+    def runtime(**settings):
+        return automatic_memory(manager, "alice", "s", [], [], agent_code="a", memory_settings=settings)
+
+    reader = runtime(enabled=False, can_read=True)
+    assert {tool.name for tool in reader.make_tools()} == {"memory_read", "memory_search"}
+    assert not reader.allow_auto_write
+    reader.complete({"messages": [HumanMessage(id="question", content="你好"), AIMessage(id="answer", content="你好")]})
+    manager.memory_request.assert_not_called()
+    writer = runtime(enabled=True, can_read=False, can_save=True, allow_auto_write=False)
+    assert [tool.name for tool in writer.make_tools()] == ["memory_save"]
+    assert not writer.allow_auto_write
+    writer.prepare({})
+    manager.memory_request.assert_not_called()

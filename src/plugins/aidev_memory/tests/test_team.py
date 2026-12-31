@@ -3,7 +3,6 @@
 from dataclasses import replace
 
 import pytest
-
 from aidev_memory_engine import (
     MemoryEngine,
     MemoryNotFoundError,
@@ -92,3 +91,34 @@ def test_read_access_does_not_select_a_write_target():
         with pytest.raises(PermissionDeniedError):
             client.scoped.run_dream_derivation(readonly, team=True)
         assert client.scoped.rebuild_catalog(editor, team=True).scope_key == team.scope_key
+
+
+def test_shared_target_isolates_conversations_and_append_permissions():
+    shared = target("shared", "alice")
+    team = target("shared")
+    scope = MemoryScope(
+        tenant_id="example",
+        actor_id="alice",
+        user_id="alice",
+        caller_app_id="a",
+        read_scopes=(shared, team),
+        write_targets={"default": shared},
+        team_write_targets=(team,),
+        team_append_only=True,
+    )
+    other = replace(scope, caller_app_id="b")
+    assert scope.session_scope_key != other.session_scope_key
+    assert scope.read_scope_keys == other.read_scope_keys
+    assert not scope.writable_team_scope_keys
+    command = WriteMemoryCommand(summary="团队约定周三评审", memory_type="fact")
+    with MemoryEngine(llm=FakeLLMInvoker()) as client:
+        with pytest.raises(PermissionDeniedError):
+            client.scoped.write_team_memory(scope, command)
+        saved = client.scoped.write_team_memory(scope, command, target_namespace="shared").record
+        assert saved.is_team
+        with pytest.raises(PermissionDeniedError):
+            client.scoped.write_team_memory(
+                scope, replace(command, replace_memory_id=saved.memory_id), target_namespace="shared"
+            )
+        with pytest.raises(PermissionDeniedError):
+            scope.resolve_derivation_target([saved], ())

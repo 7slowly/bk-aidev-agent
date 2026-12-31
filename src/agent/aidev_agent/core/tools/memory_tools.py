@@ -174,7 +174,7 @@ class MemorySaveArgs(BaseModel):
     )
     share_scope: ShareScopeLiteral = Field(
         default="auto",
-        description="个人记忆范围，auto 按宿主策略保存，local 仅当前项目或助手，shared 在宿主允许的范围内共享",
+        description="个人记忆默认保存到指定库。工作台可用 local 限定当前项目或用 shared 跨项目共享",
     )
 
 
@@ -543,8 +543,11 @@ def build_memory_tools(
     build_idempotency_key: IdempotencyKeyBuilder | None = None,
     count_read_as_access: bool = True,
     read_only: bool = False,
+    can_read: bool = True,
 ) -> list[StructuredTool]:
-    """构造记忆工具集：默认静态固定 5 工具；只读态固定 2 工具（memory_search + memory_read）。"""
+    """按读写权限提供对应工具，自动学习独立控制。"""
+    if not can_read:
+        return [] if read_only else [_build_save_tool(run_tool, build_idempotency_key=build_idempotency_key)]
     read_tools = [
         _build_search_tool(run_tool),
         _build_read_tool(run_tool, count_as_access=count_read_as_access),

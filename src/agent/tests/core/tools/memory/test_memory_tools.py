@@ -7,8 +7,6 @@ import json
 from typing import Any
 
 import pytest
-from langchain_core.messages import ToolMessage
-
 from aidev_agent.core.tools.memory_client import MemoryClient, MemoryValidationError
 from aidev_agent.core.tools.memory_tools import (
     READ_ONLY_TOOL_NAMES,
@@ -19,6 +17,7 @@ from aidev_agent.core.tools.memory_tools import (
     build_memory_tools,
     format_save_result,
 )
+from langchain_core.messages import ToolMessage
 
 
 class _RecordingTransport:
@@ -273,3 +272,20 @@ def test_memory_save_share_scope_passthrough_and_flat_schema():
     client = MemoryClient(transport, username="alice", agent_code="demo-agent", timeout=5.0)
     with pytest.raises(MemoryValidationError):
         client.save(summary="非法范围", share_scope="global")
+
+
+def test_explicit_contribution_is_separate_from_personal_tools():
+    transport = _RecordingTransport()
+    client = MemoryClient(transport, "alice", "agent-a", 5.0)
+    with pytest.raises(MemoryValidationError):
+        client.contribute(target_library="", summary="团队约定")
+    assert not transport.calls
+    client.contribute(target_library="docs", summary="周五评审", idempotency_key="submit")
+    assert transport.calls[-1]["payload"] == {
+        "visibility": "team",
+        "target_library": "docs",
+        "summary": "周五评审",
+        "details": "",
+        "idempotency_key": "submit",
+    }
+    assert "target_library" not in MemorySaveArgs.model_json_schema()["properties"]

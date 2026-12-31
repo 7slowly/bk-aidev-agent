@@ -47,7 +47,7 @@ class VectorStorePort(Protocol):
         top_k: int = 30,
         tenant_id: str = "default",
     ) -> list[VectorSearchHit]:
-        """按 scope_key 分区键集合执行双路混合或单通道召回（最多 4 个作用域）。"""
+        """按 scope_key 分区键集合执行双路混合或单通道召回。"""
 
     def get_vectors(
         self,

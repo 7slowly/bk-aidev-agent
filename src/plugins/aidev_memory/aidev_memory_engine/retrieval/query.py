@@ -49,7 +49,7 @@ from aidev_memory_engine.storage import GovernanceStore, RecordReader, RecordWri
 
 
 class MemoryQueryService:
-    """只读查询应用服务：纯三维坐标，按 read_scopes 最多 4 个定长 scope_key 执行 L0/L1/L2 读取。"""
+    """只读查询应用服务：纯三维坐标，按 read_scopes 授权的定长 scope_key 执行 L0/L1/L2 读取。"""
 
     def __init__(
         self,
@@ -94,7 +94,7 @@ class MemoryQueryService:
             scope, max_profiles=max_profiles, profile_budget=profile_budget
         )
 
-        catalog_budget = max(256, budget - min(used_profile_bytes, profile_budget))
+        catalog_budget = min(budget, max(256, budget - min(used_profile_bytes, profile_budget)))
         snapshots = self._governance_store.get_catalogs_by_scope_keys(scope_keys=list(scope.read_scope_keys))
         catalog_version, catalog_domains, catalog_text, snapshot_ids, truncated = merge_scope_catalogs(
             snapshots=snapshots,
@@ -351,7 +351,7 @@ class MemoryQueryService:
         layers: list[str] | None = None,
         top_k: int = 8,
     ) -> list[SearchResultItem]:
-        """L1 联合召回：按最多 4 个 scope_key 执行 Dense + 原生 BM25 双路 RRF，再按真相源二次校验重排。"""
+        """L1 联合召回：按可读 scope_key 执行 Dense + 原生 BM25 双路 RRF，再按真相源二次校验重排。"""
         scope.require_scope("memory:read")
         query_clean = query.strip()
         if not query_clean:

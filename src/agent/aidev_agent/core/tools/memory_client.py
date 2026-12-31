@@ -259,6 +259,25 @@ class MemoryClient:
             payload["share_scope"] = clean_share_scope
         return self._request("POST", "records", payload, timeout=self._effective_write_timeout)
 
+    def contribute(
+        self, *, target_library: str, summary: str, details: str = "", idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """仅由宿主在用户确认后调用。对话工具和自动学习不使用此入口。"""
+        if not target_library.strip() or not summary.strip():
+            raise MemoryValidationError("团队投稿需要目标记忆库和正文")
+        return self._request(
+            "POST",
+            "records",
+            {
+                "visibility": "team",
+                "target_library": target_library.strip(),
+                "summary": summary,
+                "details": details,
+                "idempotency_key": idempotency_key or uuid4().hex,
+            },
+            timeout=self._effective_write_timeout,
+        )
+
     def forget(self, memory_id: str) -> dict[str, Any]:
         encoded_id = _encode_memory_id(memory_id)
         return self._request("DELETE", f"records/{encoded_id}")

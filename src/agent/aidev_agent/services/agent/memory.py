@@ -170,7 +170,12 @@ def automatic_memory(
     cooldown: FailureCooldown | None = None,
 ) -> MemoryRuntime | None:
     """为标准 SDK 对话入口自动构建记忆运行时；未开启、无权限或传输接缝缺失时直接返回 None（零工具暴露）。"""
-    if not (memory_settings or {}).get("enabled", False):
+    if not memory_settings:
+        return None
+    personal = memory_settings.get("enabled") is True
+    can_read = memory_settings.get("can_read", personal) is True
+    can_save = personal and memory_settings.get("can_save", True) is True
+    if not (can_read or can_save):
         return None
     if not isinstance(agent_code, str) or not agent_code.strip():
         return None
@@ -217,7 +222,9 @@ def automatic_memory(
             lambda config: context,
             transport=manager,
             enable_reference_audit=enable_reference_audit,
-            read_only=read_only,
+            read_only=read_only or not can_save,
+            can_read=can_read,
+            allow_auto_write=memory_settings.get("allow_auto_write", True) is True,
             cooldown=cooldown if cooldown is not None else _PROCESS_COOLDOWN,
             l0_cache=l0_cache if l0_cache is not None else _PROCESS_L0_CACHE,
             cache_scope=_resolve_cache_scope(manager),

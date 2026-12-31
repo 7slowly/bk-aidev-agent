@@ -23,7 +23,7 @@ from .enums import (
 from .exceptions import PermissionDeniedError, ValidationError
 
 DEFAULT_APP_ID = "default"
-MAX_READ_SCOPES = 4
+MAX_READ_SCOPES = 16
 MAX_DETAILS_CHARS = 20_000
 
 _VALID_SHARE_SCOPES = frozenset({"", "auto", "local", "shared"})
@@ -165,6 +165,7 @@ class MemoryScope:
     read_scopes: tuple[ScopedTarget, ...] = ()
     write_targets: Mapping[str, ScopedTarget] = field(default_factory=dict)
     team_write_targets: tuple[ScopedTarget, ...] = ()
+    team_append_only: bool = False
     allow_auto_write: bool = True
     extraction_guidance: str = ""
     source_type: str = SourceType.AGENT.value
@@ -236,6 +237,8 @@ class MemoryScope:
 
     @property
     def writable_team_scope_keys(self) -> frozenset[str]:
+        if self.team_append_only:
+            return frozenset()
         return frozenset(target.scope_key for target in self.team_write_targets)
 
     @property
@@ -255,7 +258,8 @@ class MemoryScope:
     @property
     def session_scope_key(self) -> str:
         """同一用户共享画像时，仍可单独隔离会话和消息去重。"""
-        return (self._local_target or self.primary_target).scope_key
+        target = self._local_target or self.primary_target
+        return compute_scope_key(self.tenant_id, self.caller_app_id, target.scope_key)
 
     @property
     def profile_scope_keys(self) -> list[str]:
@@ -264,13 +268,23 @@ class MemoryScope:
     def resolve_derivation_target(
         self, sources: list[MemoryItem], drafts: tuple[DeriveMemoryDraft, ...]
     ) -> ScopedTarget:
-        """派生结果不得扩大局部资料的可见范围。"""
+        """派生只能写回全部来源所属的同一可写范围。"""
+        if not sources:
+            raise PermissionDeniedError("缺少可写的派生来源")
+        keys = {item.scope_key for item in sources}
         local = self._local_target
-        if local and any(source.scope_key == local.scope_key for source in sources):
-            if any(draft.memory_type == MemoryType.USER_PROFILE for draft in drafts):
+        if local and local.scope_key in keys and keys <= self.writable_personal_scope_keys:
+            if any(d.memory_type == MemoryType.USER_PROFILE for d in drafts):
                 raise ValidationError("局部资料不能生成共享画像")
             return local
-        return self.primary_target
+        if len(keys) != 1:
+            raise ValidationError("派生来源必须属于同一作用域")
+        for target in (*self.write_targets.values(), *self.team_write_targets):
+            if target.is_team and self.team_append_only:
+                continue
+            if target.scope_key == sources[0].scope_key:
+                return target
+        raise PermissionDeniedError("无权在来源作用域中派生记忆")
 
     def resolve_write_target(self, memory_type: str, *, share_scope: str = "auto") -> ScopedTarget:
         """按记忆类型与显式共享层级路由普通个人写落点（严禁落团队层）。"""

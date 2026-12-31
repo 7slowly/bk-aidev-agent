@@ -36,6 +36,9 @@ class CandidateMatcher:
         memory_type: str,
         layer: str,
     ) -> Matches:
+        # 仅写目标不能通过消解读取或合并已有记录。
+        if (target.is_team and scope.team_append_only) or target.scope_key not in scope.read_scope_map:
+            return Matches([], [1.0], {})
         return self._match(
             tenant_id=scope.tenant_id,
             scope_key=target.scope_key,

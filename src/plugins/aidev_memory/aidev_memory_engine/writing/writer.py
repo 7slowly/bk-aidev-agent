@@ -138,6 +138,8 @@ class MemoryWriteService:
         scope.require_scope("memory:write")
         if command.is_auto_extract:
             raise PermissionDeniedError("自动学习只允许写入个人记忆")
+        if scope.team_append_only and (not target_namespace.strip() or command.replace_memory_id.strip()):
+            raise PermissionDeniedError("仅允许向明确指定的团队目标新增记忆")
         target = scope.resolve_team_write_target(target_namespace)
         if command.replace_memory_id.strip():
             return self._write_explicit_replace(scope, command, team_scope_key=target.scope_key)

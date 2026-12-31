@@ -177,6 +177,8 @@ class MemoryRuntime:
         reference_model: Any = None,
         enable_reference_audit: bool = False,
         read_only: bool = False,
+        can_read: bool = True,
+        allow_auto_write: bool = True,
         cooldown: FailureCooldown | None = None,
         l0_cache: L0SnapshotCache | None = None,
         cache_scope: int | str | None = None,
@@ -208,6 +210,8 @@ class MemoryRuntime:
         self.reference_model = reference_model
         self.enable_reference_audit = bool(enable_reference_audit)
         self.read_only = bool(read_only)
+        self.can_read = can_read
+        self.allow_auto_write = allow_auto_write and not self.read_only
         self.cooldown: FailureCooldown = cooldown if cooldown is not None else FailureCooldown()
         self.l0_cache: L0SnapshotCache = l0_cache if l0_cache is not None else L0SnapshotCache()
         self._context_id: str | None = None
@@ -376,6 +380,7 @@ class MemoryRuntime:
             build_idempotency_key=self._write_idempotency_key,
             count_read_as_access=not self.enable_reference_audit,
             read_only=self.read_only,
+            can_read=self.can_read,
         )
 
     def _load_prefetch_data(
@@ -429,7 +434,7 @@ class MemoryRuntime:
         cooldown_key: CooldownKey | None = None
         try:
             scope, query = self.input_scope(state, config)
-            if not scope:
+            if not scope or not self.can_read:
                 return {"memory": empty}
             username, ctx = self.context(config)
             self._record_turn_token(ctx["session_id"], state, str(scope[4]))
@@ -598,6 +603,8 @@ class MemoryRuntime:
             )
             if self.best_effort and self.cooldown.is_suppressed(cooldown_key, include_outage=False):
                 return {}
+        if not self.allow_auto_write:
+            return {}
         try:
             self._ingest_round(client, ctx, messages, answer, answer_text)
         except Exception as exc:  # noqa: BLE001
