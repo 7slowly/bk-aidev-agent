@@ -41,7 +41,7 @@ def _resolve_cache_scope(manager: Any) -> int | str:
     """同类资源管理器按宿主指定的场景复用快照与冷却状态。"""
     if isinstance(manager, BaseResourceManager):
         owner = f"{type(manager).__module__}.{type(manager).__qualname__}"
-        scope = getattr(manager, "memory_cache_scope", "")
+        scope = getattr(manager, "memory_cache_scope", "") or getattr(manager, "memory_authorization_scope", "")
         return f"{owner}:{scope}" if isinstance(scope, str) and scope else owner
     return id(manager)
 
