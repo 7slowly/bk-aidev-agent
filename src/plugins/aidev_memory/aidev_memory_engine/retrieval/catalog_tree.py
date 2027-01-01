@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from typing import Any
 
@@ -20,35 +22,36 @@ from aidev_memory_engine.domain.models import (
 from aidev_memory_engine.retrieval.byte_budget import fit_text_fields, json_bytes, truncate_utf8, utf8_bytes
 
 
-def encode_browse_cursor(snapshot_id: str | None, page: int) -> str:
-    """将快照标识与下一页码编码为简洁的不透明分页游标。"""
-    return f"{snapshot_id or ''}|{max(1, int(page))}"
-
-
-def decode_browse_cursor(cursor: str) -> tuple[str | None, int]:
-    """解析分页游标，返回 (snapshot_id, page)；非法或空游标安全回落为第 1 页。"""
-    raw = str(cursor or "").strip()
-    if not raw or "|" not in raw:
-        return None, 1
-    snap_part, page_part = raw.rsplit("|", 1)
-    try:
-        page = max(1, int(page_part))
-    except ValueError:
-        return None, 1
-    return (snap_part.strip() or None), page
+def decode_browse_cursor(cursor: str, page_size: int) -> tuple[str | None, int, int]:
+    """页码用于展示，实际位置以游标记录的偏移为准。"""
+    snapshot, separator, position = cursor.strip().rpartition("|")
+    number, _, index = position.partition(":")
+    if separator:
+        try:
+            page = max(1, int(number))
+            offset = max(0, int(index)) if index else (page - 1) * page_size
+            return snapshot.strip() or None, page, offset
+        except ValueError:
+            pass
+    return None, 1, 0
 
 
 def _build_scope_prefixes(ordered_targets: Sequence[ScopedTarget]) -> dict[str, str]:
     """为多作用域目录生成稳定、紧凑且唯一的节点前缀；单作用域不加前缀。"""
     if len(ordered_targets) <= 1:
         return {target.scope_key: "" for target in ordered_targets}
-    used: dict[str, int] = {}
+    reserved = {target.node_prefix or "scope" for target in ordered_targets}
+    counts: dict[str, int] = {}
     prefixes: dict[str, str] = {}
     for target in ordered_targets:
         base = target.node_prefix or "scope"
-        count = used.get(base, 0)
-        used[base] = count + 1
-        tag = base if count == 0 else f"{base}{count}"
+        count = counts.get(base, 0)
+        if count:
+            while f"{base}{count}" in reserved:
+                count += 1
+        tag = base if not count else f"{base}{count}"
+        reserved.add(tag)
+        counts[base] = count + 1
         prefixes[target.scope_key] = f"{tag}:"
     return prefixes
 
@@ -57,7 +60,10 @@ def page_members(groups: list[tuple[str | None, list[str]]], offset: int, size: 
     """按节点轮转分页取一页成员。"""
     if not groups or size <= 0:
         return []
-    low, high = 0, max((len(ids) for _, ids in groups), default=0)
+    if len(groups) == 1 and offset >= 0:
+        parent, ids = groups[0]
+        return [(parent, mid) for mid in ids[offset : offset + size]]
+    low, high = 0, max(len(ids) for _, ids in groups)
     while low < high:
         mid = (low + high + 1) // 2
         if sum(min(mid, len(ids)) for _, ids in groups) <= offset:
@@ -93,7 +99,10 @@ def extract_catalog_tree(
         return None, {}, {}, []
 
     snap_ids = [snap.snapshot_id or f"v{snap.catalog_version}" for _, snap in active_pairs]
-    composite_snapshot_id = snap_ids[0] if len(snap_ids) == 1 else "|".join(snap_ids)
+    # 多库共用一个定长快照标识，避免下一页游标随库数量增长。
+    composite_snapshot_id = (
+        snap_ids[0] if len(snap_ids) == 1 else hashlib.sha256(json.dumps(snap_ids).encode()).hexdigest()
+    )
     prefix_map = _build_scope_prefixes([target for target, _ in active_pairs])
 
     domains_map: dict[str, dict[str, Any]] = {}
@@ -166,42 +175,29 @@ def attach_unassigned_groups(
     unassigned_records: list[MemoryItem],
 ) -> None:
     """将尚未归类到具体主题的活跃记忆挂载至 @unassigned/profile 与 @unassigned/general 虚拟节点。"""
-    grouped: dict[bool, list[MemoryItem]] = {True: [], False: []}
+    grouped: dict[tuple[str, bool], list[str]] = {}
     for rec in unassigned_records:
-        grouped[rec.memory_type == MemoryType.USER_PROFILE].append(rec)
+        key = (rec.scope_key, rec.memory_type == MemoryType.USER_PROFILE)
+        grouped.setdefault(key, []).append(rec.memory_id)
 
-    for is_prof, tid, label in (
-        (True, "@unassigned/profile", "未归类画像"),
-        (False, "@unassigned/general", "未归类"),
-    ):
-        recs = grouped[is_prof]
-        if not recs:
-            continue
-        mids = sorted(rec.memory_id for rec in recs)
-        dom_id = f"{tid}/domain"
-        first = recs[0]
-        source_label = scope.label_for(first.scope_key)
-        domains_map[dom_id] = {
-            "domain_id": dom_id,
-            "namespace": first.namespace,
-            "scope_key": first.scope_key,
-            "source_label": source_label,
-            "name": "用户画像" if is_prof else label,
-            "summary": "",
-            "topic_ids": [tid],
-            "is_profile": is_prof,
-        }
-        topics_map[tid] = {
-            "topic_id": tid,
-            "domain_id": dom_id,
-            "namespace": first.namespace,
-            "scope_key": first.scope_key,
-            "source_label": source_label,
-            "name": label,
-            "summary": "",
-            "memory_ids": mids,
-            "is_profile": is_prof,
-        }
+    prefixes = _build_scope_prefixes(scope.read_scopes)
+    for target in scope.read_scopes:
+        for is_profile, suffix, label in ((True, "profile", "未归类画像"), (False, "general", "未归类")):
+            mids = grouped.get((target.scope_key, is_profile))
+            if not mids:
+                continue
+            tid = f"{prefixes[target.scope_key]}@unassigned/{suffix}"
+            did = f"{tid}/domain"
+            common = {
+                "domain_id": did,
+                "namespace": target.namespace,
+                "scope_key": target.scope_key,
+                "source_label": target.label,
+                "summary": "",
+                "is_profile": is_profile,
+            }
+            domains_map[did] = {**common, "name": "用户画像" if is_profile else label, "topic_ids": [tid]}
+            topics_map[tid] = {**common, "topic_id": tid, "name": label, "memory_ids": sorted(mids)}
 
 
 def render_browse_result(
@@ -217,7 +213,7 @@ def render_browse_result(
     page: int,
     page_size: int,
     total_items: int,
-    has_more: bool,
+    offset: int,
     budget: int,
 ) -> CatalogBrowseResult:
     """按层级（domains / topics / memories）装配浏览结果并严格执行 UTF-8 字节预算裁剪。"""
@@ -229,8 +225,8 @@ def render_browse_result(
         else "调用 memory_read 传入 memory_ids 精读完整正文与事实明细。"
     )
     sections: list[dict[str, Any]] = []
-    fields: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
-    next_cursor = encode_browse_cursor(snapshot_id, page + 1) if has_more else ""
+    end = offset + len(selected)
+    cursor_prefix = f"{snapshot_id or ''}|{page + 1}:"
     envelope: dict[str, Any] = {
         "snapshot_id": snapshot_id,
         "level": level,
@@ -238,159 +234,98 @@ def render_browse_result(
         "page": page,
         "page_size": page_size,
         "total_items": total_items,
-        "has_more": has_more,
-        "next_cursor": next_cursor,
+        "has_more": end < total_items,
+        "next_cursor": f"{cursor_prefix}{end}" if end < total_items else "",
         "truncated": False,
         "stale_snapshot": stale_snapshot,
-        "next_hint": next_hint,
+        "next_hint": next_hint if scope.read_scopes else "当前作用域暂无可读记忆目录。",
     }
 
-    if level == "domains":
-        _fill_domain_sections(selected, domains_map, sections, fields, envelope, budget)
-    elif level == "topics":
-        _fill_topic_sections(selected, domains_map, topics_map, sections, fields, envelope, budget)
-    else:
-        _fill_memory_sections(scope, selected, topics_map, records_map, sections, fields, envelope, budget)
-
-    if fields:
-        try:
-            fit_text_fields(envelope, fields, budget)
-        except (ValueError, InvalidInputError) as exc:
-            raise ValidationError(str(exc)) from exc
-
-    return CatalogBrowseResult(
-        snapshot_id=snapshot_id,
-        level=level,
-        sections=sections,
-        page=page,
-        page_size=page_size,
-        total_items=total_items,
-        has_more=has_more,
-        next_cursor=next_cursor,
-        truncated=bool(envelope["truncated"]),
-        stale_snapshot=stale_snapshot,
-        next_hint=next_hint,
-    )
-
-
-def _fill_domain_sections(
-    selected: list[tuple[str | None, str]],
-    domains_map: dict[str, dict[str, Any]],
-    sections: list[dict[str, Any]],
-    fields: list[tuple[dict[str, Any], str, str, dict[str, Any]]],
-    envelope: dict[str, Any],
-    budget: int,
-) -> None:
-    for _, did in selected:
-        d = domains_map[did]
-        summary_orig = d["summary"]
-        row: dict[str, Any] = {
-            "node_id": did,
-            "domain_id": did,
-            "namespace": d["namespace"],
-            "source_label": d["source_label"],
-            "name": d["name"],
-            "summary": summary_orig[:1] if summary_orig else "",
-            "topic_count": len(d["topic_ids"]),
-            "is_profile": d["is_profile"],
-        }
-        sections.append(row)
-        if json_bytes(envelope) > budget:
-            sections.pop()
-            envelope["truncated"] = True
-            break
-        if summary_orig:
-            fields.append((row, "summary", summary_orig, envelope))
-
-
-def _fill_topic_sections(
-    selected: list[tuple[str | None, str]],
-    domains_map: dict[str, dict[str, Any]],
-    topics_map: dict[str, dict[str, Any]],
-    sections: list[dict[str, Any]],
-    fields: list[tuple[dict[str, Any], str, str, dict[str, Any]]],
-    envelope: dict[str, Any],
-    budget: int,
-) -> None:
-    grouped: dict[str, dict[str, Any]] = {}
-    for parent_did, tid in selected:
-        if parent_did is None or tid not in topics_map:
-            continue
-        t = topics_map[tid]
-        sec = grouped.get(parent_did)
-        if sec is None:
-            d = domains_map[parent_did]
-            sec = {
-                "node_id": parent_did,
-                "domain_id": parent_did,
-                "name": d["name"],
-                "source_label": d["source_label"],
-                "items": [],
+    groups: dict[str, list[dict[str, Any]]] = {}
+    entries = []
+    field = "preview" if level == "memories" else "summary"
+    for index, (parent, key) in enumerate(selected, offset):
+        if level == "domains":
+            domain = domains_map[key]
+            items = sections
+            row = {
+                "node_id": key,
+                "domain_id": key,
+                "namespace": domain["namespace"],
+                "source_label": domain["source_label"],
+                "name": domain["name"],
+                "summary": domain["summary"] or "",
+                "topic_count": len(domain["topic_ids"]),
+                "is_profile": domain["is_profile"],
             }
-            grouped[parent_did] = sec
-            sections.append(sec)
-        summary_orig = t["summary"]
-        item_row: dict[str, Any] = {
-            "node_id": tid,
-            "topic_id": tid,
-            "name": t["name"],
-            "summary": summary_orig[:1] if summary_orig else "",
-            "memory_count": len(t["memory_ids"]),
-            "is_profile": t["is_profile"],
-        }
-        sec["items"].append(item_row)
-        if json_bytes(envelope) > budget:
-            sec["items"].pop()
-            if not sec["items"]:
-                sections.pop()
-                grouped.pop(parent_did, None)
-            envelope["truncated"] = True
-            break
-        if summary_orig:
-            fields.append((item_row, "summary", summary_orig, envelope))
+        elif level == "topics":
+            if parent is None or key not in topics_map:
+                continue
+            if parent not in groups:
+                domain = domains_map[parent]
+                groups[parent] = []
+                sections.append(
+                    {
+                        "node_id": parent,
+                        "domain_id": parent,
+                        "name": domain["name"],
+                        "source_label": domain["source_label"],
+                        "items": groups[parent],
+                    }
+                )
+            items = groups[parent]
+            topic = topics_map[key]
+            row = {
+                "node_id": key,
+                "topic_id": key,
+                "name": topic["name"],
+                "summary": topic["summary"] or "",
+                "memory_count": len(topic["memory_ids"]),
+                "is_profile": topic["is_profile"],
+            }
+        else:
+            if parent is None or key not in records_map:
+                continue
+            if parent not in groups:
+                groups[parent] = []
+                sections.append(
+                    {"node_id": parent, "topic_id": parent, "name": topics_map[parent]["name"], "items": groups[parent]}
+                )
+            items = groups[parent]
+            rec = records_map[key]
+            row = {
+                "memory_id": rec.memory_id,
+                "namespace": rec.namespace,
+                "source_label": scope.label_for(rec.scope_key),
+                "memory_type": rec.memory_type,
+                "layer": rec.layer,
+                "preview": rec.summary or "",
+                "has_details": rec.has_details,
+            }
+        items.append(row)
+        entries.append((index, items, row, row[field]))
 
-
-def _fill_memory_sections(
-    scope: MemoryScope,
-    selected: list[tuple[str | None, str]],
-    topics_map: dict[str, dict[str, Any]],
-    records_map: dict[str, MemoryItem],
-    sections: list[dict[str, Any]],
-    fields: list[tuple[dict[str, Any], str, str, dict[str, Any]]],
-    envelope: dict[str, Any],
-    budget: int,
-) -> None:
-    grouped: dict[str, dict[str, Any]] = {}
-    for parent_tid, mid in selected:
-        if parent_tid is None or mid not in records_map:
-            continue
-        rec = records_map[mid]
-        sec = grouped.get(parent_tid)
-        if sec is None:
-            t = topics_map[parent_tid]
-            sec = {"node_id": parent_tid, "topic_id": parent_tid, "name": t["name"], "items": []}
-            grouped[parent_tid] = sec
-            sections.append(sec)
-        preview_orig = rec.summary
-        item_row: dict[str, Any] = {
-            "memory_id": rec.memory_id,
-            "namespace": rec.namespace,
-            "source_label": scope.label_for(rec.scope_key),
-            "memory_type": rec.memory_type,
-            "layer": rec.layer,
-            "preview": preview_orig.lstrip()[:1] if preview_orig else "",
-            "has_details": rec.has_details,
-        }
-        sec["items"].append(item_row)
-        if json_bytes(envelope) > budget:
-            sec["items"].pop()
-            if not sec["items"]:
+    if json_bytes(envelope) > budget:
+        for _, _, row, text in entries:
+            row[field] = text[:1]
+        # 游标指向第一个未装入的条目，裁剪时把游标本身也计入预算。
+        while entries and json_bytes(envelope) > budget:
+            index, items, _, _ = entries.pop()
+            items.pop()
+            if items is not sections and not items:
                 sections.pop()
-                grouped.pop(parent_tid, None)
             envelope["truncated"] = True
-            break
-        if preview_orig:
-            fields.append((item_row, "preview", preview_orig, envelope))
+            envelope["has_more"] = bool(entries)
+            envelope["next_cursor"] = f"{cursor_prefix}{index}" if entries else ""
+        if not entries and json_bytes(envelope) > budget:
+            raise ValidationError("max_bytes 小于返回目录最小结构所需字节数")
+        fields = [(row, field, text, envelope) for _, _, row, text in entries if text]
+        if fields:
+            try:
+                fit_text_fields(envelope, fields, budget)
+            except (ValueError, InvalidInputError) as exc:
+                raise ValidationError(str(exc)) from exc
+    return CatalogBrowseResult(**envelope)
 
 
 def merge_scope_catalogs(
@@ -412,7 +347,7 @@ def merge_scope_catalogs(
 
     _, domains_map, topics_map, _ = extract_catalog_tree(
         snapshots=snapshots,
-        ordered_targets=non_empty_targets,
+        ordered_targets=ordered_targets,
     )
     merged_version = 0
     merged_domains: list[dict[str, Any]] = []

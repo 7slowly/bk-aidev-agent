@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -158,26 +158,15 @@ class MemoryQueryService:
 
         clean_node_id = (node_id or "").strip()
         expected_snapshot_id: str | None = None
-        if cursor and cursor.strip():
-            expected_snapshot_id, page = decode_browse_cursor(cursor)
         offset = (page - 1) * page_size
+        if cursor and cursor.strip():
+            expected_snapshot_id, page, offset = decode_browse_cursor(cursor, page_size)
 
-        if not scope.read_scopes:
-            return CatalogBrowseResult(
-                snapshot_id=None,
-                level="domains",
-                sections=[],
-                page=page,
-                page_size=page_size,
-                total_items=0,
-                has_more=False,
-                truncated=False,
-                stale_snapshot=False,
-                next_hint="当前作用域暂无可读记忆目录。",
-                next_cursor="",
-            )
-
-        snapshots = self._governance_store.get_catalogs_by_scope_keys(scope_keys=list(scope.read_scope_keys))
+        snapshots = (
+            self._governance_store.get_catalogs_by_scope_keys(scope_keys=list(scope.read_scope_keys))
+            if scope.read_scopes
+            else []
+        )
         current_snapshot_id, domains_map, topics_map, unassigned_ids = extract_catalog_tree(
             snapshots=snapshots,
             ordered_targets=scope.read_scopes,
@@ -192,15 +181,15 @@ class MemoryQueryService:
             )
 
         stale = bool(expected_snapshot_id and current_snapshot_id and expected_snapshot_id != current_snapshot_id)
-        if not clean_node_id:
+        if not clean_node_id or not scope.read_scopes:
             level = "domains"
             groups: list[tuple[str | None, list[str]]] = [(None, list(domains_map.keys()))]
         elif clean_node_id in domains_map:
             level = "topics"
-            groups = [(clean_node_id, list(domains_map[clean_node_id]["topic_ids"]))]
+            groups = [(clean_node_id, domains_map[clean_node_id]["topic_ids"])]
         elif clean_node_id in topics_map:
             level = "memories"
-            groups = [(clean_node_id, list(topics_map[clean_node_id]["memory_ids"]))]
+            groups = [(clean_node_id, topics_map[clean_node_id]["memory_ids"])]
         else:
             level = "domains"
             groups = []
@@ -208,7 +197,6 @@ class MemoryQueryService:
 
         total_items = sum(len(ids) for _, ids in groups)
         selected = page_members(groups, offset, page_size)
-        has_more = offset + len(selected) < total_items
 
         records_map: dict[str, MemoryItem] = {}
         if level == "memories" and selected:
@@ -229,7 +217,7 @@ class MemoryQueryService:
             page=page,
             page_size=page_size,
             total_items=total_items,
-            has_more=has_more,
+            offset=offset,
             budget=budget,
         )
 
@@ -281,66 +269,51 @@ class MemoryQueryService:
         include_details: bool,
         budget: int,
     ) -> list[MemoryReadResult]:
-        rows: list[dict[str, Any]] = []
-        fields: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
+        rows = []
         for mid in dedup_ids:
             rec = visible_map.get(mid)
             if rec is None:
                 continue
-            orig_body = {
-                "content": rec.summary,
-                "details": rec.details if (include_details and rec.details.strip()) else None,
-                "conditions": rec.conditions
-                if (rec.memory_type == MemoryType.EXPERIENCE and rec.conditions.strip())
-                else None,
-            }
-            body: dict[str, Any] = {k: (v.lstrip()[:1] if v else None) for k, v in orig_body.items()}
-            body["content"] = orig_body["content"].lstrip()[:1] if orig_body["content"] else ""
-            row: dict[str, Any] = {
-                "memory_id": rec.memory_id,
-                "namespace": rec.namespace,
-                "user_id": rec.user_id,
-                "scope_key": rec.scope_key,
-                "source_label": scope.label_for(rec.scope_key),
-                "memory_type": rec.memory_type,
-                "layer": rec.layer,
-                "body": body,
-                "truncated": body != orig_body,
-            }
-            rows.append(row)
-            if json_bytes(rows) > budget:
-                rows.pop()
-                break
-            for key, value in orig_body.items():
-                if value:
-                    fields.append((body, key, value, row))
+            rows.append(
+                {
+                    "memory_id": rec.memory_id,
+                    "namespace": rec.namespace,
+                    "user_id": rec.user_id,
+                    "scope_key": rec.scope_key,
+                    "source_label": scope.label_for(rec.scope_key),
+                    "memory_type": rec.memory_type,
+                    "layer": rec.layer,
+                    "content": rec.summary,
+                    "details": rec.details if include_details and rec.details.strip() else None,
+                    "conditions": rec.conditions
+                    if rec.memory_type == MemoryType.EXPERIENCE and rec.conditions.strip()
+                    else None,
+                    "truncated": False,
+                }
+            )
 
-        if not rows and visible_map:
-            raise ValidationError("max_bytes 小于返回精读结果最小结构所需字节数")
-        for row in rows:
-            row["truncated"] = False
-        if fields:
+        # 完整结果能容纳时无需逐字裁剪，预算包含列表的外层字段。
+        if rows and json_bytes({"items": rows}) > budget:
+            fields = []
+            kept = []
+            for row in rows:
+                text = {key: row[key] for key in ("content", "details", "conditions") if row[key]}
+                for key, value in text.items():
+                    row[key] = value[:1]
+                kept.append(row)
+                if json_bytes({"items": kept}) > budget:
+                    kept.pop()
+                    break
+                fields.extend((row, key, value, row) for key, value in text.items())
+            if not kept:
+                raise ValidationError("max_bytes 小于返回精读结果最小结构所需字节数")
+            rows = kept
             try:
-                fit_text_fields(rows, fields, budget)
+                fit_text_fields({"items": rows}, fields, budget)
             except (ValueError, InvalidInputError) as exc:
                 raise ValidationError(str(exc)) from exc
 
-        return [
-            MemoryReadResult(
-                memory_id=row["memory_id"],
-                namespace=row["namespace"],
-                user_id=row["user_id"],
-                scope_key=row["scope_key"],
-                source_label=row["source_label"],
-                memory_type=row["memory_type"],
-                layer=row["layer"],
-                content=row["body"]["content"],
-                details=row["body"]["details"],
-                conditions=row["body"]["conditions"],
-                truncated=bool(row["truncated"]),
-            )
-            for row in rows
-        ]
+        return [MemoryReadResult(**row) for row in rows]
 
     def search_memories(
         self,
@@ -469,29 +442,36 @@ class MemoryQueryService:
         record = self._assert_record_visible(scope, raw)
         return self._hydrate_derived_source_counts(scope.tenant_id, [record])[0]
 
-    def get_record_versions(self, scope: MemoryScope, *, memory_id: str, max_depth: int = 20) -> list[MemoryItem]:
-        """沿 SUPERSEDED_BY 双向遍历构造按时间倒序的完整版本历史链。"""
+    def _collect_relations(
+        self, scope: MemoryScope, memory_id: str, max_depth: int, *, versions_only: bool
+    ) -> tuple[set[str], list[MemoryRelationEdge]]:
+        """按层批量查边，每个节点最多展开一次。"""
         scope.require_scope("memory:read")
         raw = self._reader.get_record_any_status(tenant_id=scope.tenant_id, memory_id=memory_id)
         self._assert_record_visible(scope, raw)
-
-        visited: set[str] = {memory_id}
-        frontier: list[str] = [memory_id]
-        hops = max(1, min(int(max_depth), 20))
-        for _ in range(hops):
+        visited = {memory_id}
+        frontier = [memory_id]
+        edges: dict[tuple[str, str, str], MemoryRelationEdge] = {}
+        for _ in range(max(1, min(int(max_depth), 20))):
             if not frontier:
                 break
-            batch_edges = self._reader.list_relations_for_memories(tenant_id=scope.tenant_id, memory_ids=frontier)
-            next_frontier: list[str] = []
-            for edge in batch_edges:
-                if edge.relation_type != RelationType.SUPERSEDED_BY:
-                    continue
+            batch = self._reader.list_relations_for_memories(tenant_id=scope.tenant_id, memory_ids=frontier)
+            frontier = []
+            for edge in batch:
+                if versions_only:
+                    if edge.relation_type != RelationType.SUPERSEDED_BY:
+                        continue
+                else:
+                    edges.setdefault((edge.from_memory_id, edge.to_memory_id, edge.relation_type), edge)
                 for node_id in (edge.from_memory_id, edge.to_memory_id):
                     if node_id not in visited:
                         visited.add(node_id)
-                        next_frontier.append(node_id)
-            frontier = next_frontier
+                        frontier.append(node_id)
+        return visited, list(edges.values())
 
+    def get_record_versions(self, scope: MemoryScope, *, memory_id: str, max_depth: int = 20) -> list[MemoryItem]:
+        """沿 SUPERSEDED_BY 双向遍历构造按时间倒序的完整版本历史链。"""
+        visited, _ = self._collect_relations(scope, memory_id, max_depth, versions_only=True)
         all_rows = self._reader.get_records_any_status_by_ids(tenant_id=scope.tenant_id, memory_ids=sorted(visited))
         visible = filter_readable_items(all_rows, scope)
         visible.sort(key=lambda item: (item.created_at, item.id), reverse=True)
@@ -506,52 +486,19 @@ class MemoryQueryService:
 
     def get_record_lineage(self, scope: MemoryScope, *, memory_id: str, max_depth: int = 20) -> MemoryLineageBundle:
         """多跳有界 BFS 血缘溯源（≤20 跳，按层批量查边零 N+1）。"""
-        scope.require_scope("memory:read")
-        raw = self._reader.get_record_any_status(tenant_id=scope.tenant_id, memory_id=memory_id)
-        self._assert_record_visible(scope, raw)
-
-        visited: set[str] = {memory_id}
-        frontier: list[str] = [memory_id]
-        edge_map: dict[tuple[str, str, str], MemoryRelationEdge] = {}
-        hops = max(1, min(int(max_depth), 20))
-
-        for _ in range(hops):
-            if not frontier:
-                break
-            batch_edges = self._reader.list_relations_for_memories(tenant_id=scope.tenant_id, memory_ids=frontier)
-            next_frontier: list[str] = []
-            for edge in batch_edges:
-                key = (edge.from_memory_id, edge.to_memory_id, edge.relation_type)
-                if key not in edge_map:
-                    edge_map[key] = edge
-                for node_id in (edge.from_memory_id, edge.to_memory_id):
-                    if node_id not in visited:
-                        visited.add(node_id)
-                        next_frontier.append(node_id)
-            frontier = next_frontier
-
+        visited, edges = self._collect_relations(scope, memory_id, max_depth, versions_only=False)
         related_ids = sorted(visited - {memory_id})
         if not related_ids:
-            return MemoryLineageBundle(
-                memory_id=memory_id,
-                upstream_sources=[],
-                downstream_derived=[],
-                superseded_from=[],
-                superseded_by=[],
-                merged_from=[],
-                edges=[],
-            )
+            return MemoryLineageBundle(memory_id, [], [], [], [])
 
         related_records = self._reader.get_records_any_status_by_ids(tenant_id=scope.tenant_id, memory_ids=related_ids)
         visible_related = self._hydrate_derived_source_counts(
             scope.tenant_id, filter_readable_items(related_records, scope)
         )
         visible_map = {item.memory_id: item for item in visible_related}
-        visible_node_ids = set(visible_map.keys()) | {memory_id}
+        visible_node_ids = visible_map.keys() | {memory_id}
         visible_edges = [
-            edge
-            for edge in edge_map.values()
-            if edge.from_memory_id in visible_node_ids and edge.to_memory_id in visible_node_ids
+            edge for edge in edges if edge.from_memory_id in visible_node_ids and edge.to_memory_id in visible_node_ids
         ]
         return self._assemble_lineage_bundle(
             memory_id=memory_id,
@@ -567,57 +514,30 @@ class MemoryQueryService:
         visible_map: dict[str, MemoryItem],
     ) -> MemoryLineageBundle:
         """从有界 BFS 边集分别汇总上下游直达与多跳血缘节点列表。"""
-        buckets: dict[str, dict[str, MemoryItem]] = {
-            "upstream": {},
-            "downstream": {},
-            "sup_from": {},
-            "sup_by": {},
-            "merged_from": {},
-        }
-        out_adj: dict[str, list[MemoryRelationEdge]] = {}
-        in_adj: dict[str, list[MemoryRelationEdge]] = {}
+        outgoing: dict[tuple[str, str], list[str]] = defaultdict(list)
+        incoming: dict[tuple[str, str], list[str]] = defaultdict(list)
         for edge in edges:
-            out_adj.setdefault(edge.from_memory_id, []).append(edge)
-            in_adj.setdefault(edge.to_memory_id, []).append(edge)
+            outgoing[edge.relation_type, edge.from_memory_id].append(edge.to_memory_id)
+            incoming[edge.relation_type, edge.to_memory_id].append(edge.from_memory_id)
 
-        def _walk(start: str, rel_types: set[str], forward: bool) -> list[MemoryItem]:
-            seen: set[str] = {start}
-            q: deque[str] = deque([start])
-            found: list[MemoryItem] = []
-            while q:
-                curr = q.popleft()
-                for e in (out_adj if forward else in_adj).get(curr, ()):
-                    if e.relation_type not in rel_types:
-                        continue
-                    nxt = e.to_memory_id if forward else e.from_memory_id
-                    if nxt in seen:
-                        continue
-                    seen.add(nxt)
-                    if nxt in visible_map:
-                        found.append(visible_map[nxt])
-                    q.append(nxt)
+        def walk(adjacency: dict[tuple[str, str], list[str]], kind: RelationType) -> dict[str, MemoryItem]:
+            found: dict[str, MemoryItem] = {}
+            queue = deque([memory_id])
+            while queue:
+                for other in adjacency.get((kind, queue.popleft()), ()):
+                    if other != memory_id and other not in found:
+                        found[other] = visible_map[other]
+                        queue.append(other)
             return found
 
-        for item in _walk(memory_id, {RelationType.DERIVED_FROM.value}, forward=True):
-            buckets["upstream"][item.memory_id] = item
-        for item in _walk(memory_id, {RelationType.DERIVED_FROM.value}, forward=False):
-            buckets["downstream"][item.memory_id] = item
-        for item in _walk(memory_id, {RelationType.SUPERSEDED_BY.value}, forward=False):
-            buckets["sup_from"][item.memory_id] = item
-        for item in _walk(memory_id, {RelationType.SUPERSEDED_BY.value}, forward=True):
-            buckets["sup_by"][item.memory_id] = item
-        for item in _walk(memory_id, {RelationType.MERGED_FROM.value}, forward=True):
-            buckets["merged_from"][item.memory_id] = item
-        for item in _walk(memory_id, {RelationType.MERGED_FROM.value}, forward=False):
-            buckets["sup_by"][item.memory_id] = item
-
+        successors = walk(outgoing, RelationType.SUPERSEDED_BY) | walk(incoming, RelationType.MERGED_FROM)
         return MemoryLineageBundle(
             memory_id=memory_id,
-            upstream_sources=list(buckets["upstream"].values()),
-            downstream_derived=list(buckets["downstream"].values()),
-            superseded_from=list(buckets["sup_from"].values()),
-            superseded_by=list(buckets["sup_by"].values()),
-            merged_from=list(buckets["merged_from"].values()),
+            upstream_sources=list(walk(outgoing, RelationType.DERIVED_FROM).values()),
+            downstream_derived=list(walk(incoming, RelationType.DERIVED_FROM).values()),
+            superseded_from=list(walk(incoming, RelationType.SUPERSEDED_BY).values()),
+            superseded_by=list(successors.values()),
+            merged_from=list(walk(outgoing, RelationType.MERGED_FROM).values()),
             edges=edges,
         )
 

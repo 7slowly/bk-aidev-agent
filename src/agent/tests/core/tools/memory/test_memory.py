@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import time
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -482,9 +483,10 @@ def test_multimodal_human_message_loads_l0_and_l1_and_ingests_text():
     assert [c["subpath"] for c in transport.calls] == ["context"]
 
 
-def test_prefetch_cooldown_does_not_suppress_completed_turns():
+@pytest.mark.parametrize("error", [RuntimeError("memory service 503"), TimeoutError(), ConnectionError()])
+def test_prefetch_cooldown_does_not_suppress_completed_turns(error):
     transport = InMemoryMemoryTransport()
-    transport.fail_on["context"] = RuntimeError("memory service 503")
+    transport.fail_on["context"] = error
     cooldown = FailureCooldown()
     runtime = _make_runtime(transport, cooldown=cooldown, failure_cooldown_seconds=60.0)
 
@@ -509,14 +511,14 @@ def test_prefetch_cooldown_does_not_suppress_completed_turns():
     third = runtime.prepare(state, {})
     assert len(third["memory"]["profiles"]) == 1
 
-    # 验证有界容量上限淘汰最旧条目，不会无界增长
-    bounded = FailureCooldown(max_entries=2)
-    bounded.record((1, "t", "a", "u1"), 60.0)
-    bounded.record((1, "t", "a", "u2"), 60.0)
-    bounded.record((1, "t", "a", "u3"), 60.0)
-    assert not bounded.is_suppressed((1, "t", "a", "u1"))
-    assert bounded.is_suppressed((1, "t", "a", "u2"))
-    assert bounded.is_suppressed((1, "t", "a", "u3"))
+
+def test_cooldown_keeps_only_the_most_recent_entries():
+    keys = [(1, "t", "a", str(i)) for i in range(6)]
+    for capacity in range(1, len(keys) + 1):
+        cooldown = FailureCooldown(max_entries=capacity)
+        for key in keys:
+            cooldown.record(key, 60.0)
+        assert [key for key in keys if cooldown.is_suppressed(key)] == keys[-capacity:]
 
 
 def test_l1_search_failure_keeps_loaded_profile_and_does_not_poison_future_l0():
@@ -1126,79 +1128,36 @@ def test_agent_reads_are_evidence_only_and_adoption_is_counted_once(adopted):
     assert transport.cited == ([mid] if adopted else [])
 
 
-def test_tool_call_replay_and_cross_turn_call_0_idempotency():
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_tool_call_replay_and_cross_turn_call_0_idempotency(asynchronous):
     transport = InMemoryMemoryTransport()
     runtime = _make_runtime(transport)
     save = next(tool for tool in runtime.make_tools() if tool.name == "memory_save")
     assert "idempotency_key" not in save.args
 
-    # 同轮重放相同 call_id 产生相同幂等键；不同 call_id 产生不同键
-    for call_id in ["call-a", "call-a", "call-b"]:
-        save.invoke(
-            {
-                "type": "tool_call",
-                "id": call_id,
-                "name": "memory_save",
-                "args": {"memory_type": "fact", "summary": "project name"},
-            },
-            config={"run_id": "run-1"},
-        )
-    first, replay, distinct = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
-    assert first == replay and first != distinct
+    async def run():
+        seen = set()
+        messages = []
+        for turn in range(3):
+            if turn:
+                messages.append(HumanMessage(content="保存"))
+                runtime.prepare({"messages": list(messages)}, {})
+                messages.append(AIMessage(content="好"))
+            for run_id, call_id in product((None, "run-1", "run-2"), ("call_0", "call_1")):
+                config = {"run_id": run_id} if run_id else {}
+                args = {"memory_type": "fact", "summary": "相同内容"}
+                call = {"type": "tool_call", "name": "memory_save", "id": call_id, "args": args}
+                transport.calls.clear()
+                for _ in range(2):
+                    if asynchronous:
+                        await save.ainvoke(call, config=config)
+                    else:
+                        save.invoke(call, config=config)
+                first, replay = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
+                assert first and first == replay and first not in seen
+                seen.add(first)
 
-    # 跨轮重置 tool_call.id="call_0" 时（run_id 或轮次变化）必须产生不同幂等键，避免永久 HTTP 409
-    transport.calls.clear()
-    save.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "t1"}},
-        config={"run_id": "run-turn-1"},
-    )
-    save.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "t2"}},
-        config={"run_id": "run-turn-2"},
-    )
-    turn1_key, turn2_key = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
-    assert turn1_key != turn2_key
-
-    # 无 run_id 时通过 prepare() 轮次推进同样区分跨轮 call_0，且同轮重试保持一致
-    transport.calls.clear()
-    runtime.prepare({"messages": [HumanMessage(content="保存")]}, {})
-    save.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "a"}}
-    )
-    save.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "a"}}
-    )
-    runtime.prepare(
-        {"messages": [HumanMessage(content="保存"), AIMessage(content="好"), HumanMessage(content="保存")]}, {}
-    )
-    save.invoke(
-        {"type": "tool_call", "id": "call_0", "name": "memory_save", "args": {"memory_type": "fact", "summary": "b"}}
-    )
-    p_t1, p_t1_retry, p_t2 = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
-    assert p_t1 == p_t1_retry and p_t1 != p_t2
-
-
-def test_async_tool_call_replay_keeps_request_identity():
-    """异步 LangGraph ainvoke 同样须保留 tool_call.id 与 run_id 派生的幂等键。"""
-    transport = InMemoryMemoryTransport()
-    runtime = _make_runtime(transport)
-    save = next(tool for tool in runtime.make_tools() if tool.name == "memory_save")
-
-    async def _run():
-        for call_id in ["async-call-a", "async-call-a", "async-call-b"]:
-            await save.ainvoke(
-                {
-                    "type": "tool_call",
-                    "id": call_id,
-                    "name": "memory_save",
-                    "args": {"memory_type": "fact", "summary": "async fact"},
-                },
-                config={"run_id": "async-run-1"},
-            )
-
-    asyncio.run(_run())
-    first, replay, distinct = [c["payload"]["idempotency_key"] for c in transport.calls if c["subpath"] == "records"]
-    assert first == replay and first != distinct
+    asyncio.run(run())
 
 
 def test_ingest_round_fallback_ids_distinguish_repeated_phrases_across_turns():
@@ -1217,10 +1176,11 @@ def test_ingest_round_fallback_ids_distinguish_repeated_phrases_across_turns():
     assert a1_id != a2_id
 
 
-def test_read_write_timeouts_are_split_and_validated():
+@pytest.mark.parametrize("read,write", [(4.0, 18.0), (0.5, 0.25), (2.5, 2.5)])
+def test_read_write_timeouts_are_split_and_validated(read, write):
     """读写超时独立分档：查询沿用 request_timeout，写入/替换使用 write_timeout。"""
     transport = InMemoryMemoryTransport()
-    runtime = _make_runtime(transport, request_timeout=4.0, write_timeout=18.0)
+    runtime = _make_runtime(transport, request_timeout=read, write_timeout=write)
     assert runtime.reference_timeout == 2.0
 
     tools = {t.name: t for t in runtime.make_tools()}
@@ -1229,8 +1189,8 @@ def test_read_write_timeouts_are_split_and_validated():
     tools["memory_save"].invoke({"memory_type": "fact", "summary": "replaced", "replace_memory_id": "mem-fact-1"})
 
     by_subpath = {c["subpath"]: c["timeout"] for c in transport.calls}
-    assert by_subpath["search"] == 4.0
-    assert by_subpath["records"] == 18.0
+    assert by_subpath["search"] == read
+    assert by_subpath["records"] == write
 
     with pytest.raises(ValueError, match="write_timeout"):
         _make_runtime(transport, write_timeout=0)
@@ -1333,7 +1293,7 @@ def test_cold_start_zero_memory_still_injects_stable_tool_guidance_and_blocks_pr
             BaseResourceManager._validate_memory_subpath(forbidden)
 
 
-@pytest.mark.parametrize("limit", [1, 7, 80, 4000])
+@pytest.mark.parametrize("limit", sorted({1, 7, 80, 4000} | {2**i + d for i in range(1, 10) for d in (-1, 0, 1)}))
 def test_total_memory_prompt_budget_includes_profiles_catalog_conditions_and_labels(limit):
     runtime = _make_runtime(InMemoryMemoryTransport(), max_context_chars=limit)
     state = {"messages": [HumanMessage(id="q", content="MySQL 版本")]}

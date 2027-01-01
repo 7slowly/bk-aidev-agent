@@ -79,9 +79,6 @@ class MemoryGovernanceService:
         failed_reviews: set[str] = set()
         catalog_failed = False
         dream_failed = False
-        state = self._governance_store.get_scope_state(scope_key=scope_key)
-        if state is None:
-            return {"scope_key": scope_key, "steps": executed}
 
         for _ in range(max(1, max_steps)):
             state = self._governance_store.get_scope_state(scope_key=scope_key)

@@ -34,7 +34,8 @@ def is_record_readable(record: MemoryItem, scope: MemoryScope) -> bool:
 
 def filter_readable_items(records: Iterable[MemoryItem], scope: MemoryScope) -> list[MemoryItem]:
     """批量过滤当前作用域允许读取的记忆列表（纯内存判定，零额外 SQL）。"""
-    return [rec for rec in records if is_record_readable(rec, scope)]
+    allowed = scope.read_scope_map
+    return [rec for rec in records if rec.tenant_id == scope.tenant_id and rec.scope_key in allowed]
 
 
 def assert_can_mutate_record(record: MemoryItem, scope: MemoryScope) -> None:

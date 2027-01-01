@@ -455,7 +455,8 @@ def test_chat_uses_published_memory_revision_for_reads_and_learning(manager):
     assert all(req["headers"] == {"X-Memory-Revision": "helper:3"} for req in requests.values())
 
 
-def test_new_revision_does_not_reuse_previous_prepared_memory(manager):
+@pytest.mark.parametrize("revision", ["helper:2", "helper:3", "helper:4", "other:3", ""])
+def test_only_same_revision_reuses_prepared_memory(manager, revision):
     msg = HumanMessage(id="q", content="发布流程")
     state = {"messages": [msg]}
 
@@ -472,4 +473,4 @@ def test_new_revision_does_not_reuse_previous_prepared_memory(manager):
         )
 
     state.update(build("helper:3").prepare(state, {}))
-    assert build("helper:4").prepared_context(state, {}) is None
+    assert (build(revision).prepared_context(state, {}) is not None) == (revision == "helper:3")

@@ -50,18 +50,28 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return max(0.0, dot / (norm_a * norm_b))
 
 
-def _matches_scalar_filters(
-    doc: VectorDocument,
-    *,
-    type_set: set[str] | None,
-    layer_set: set[str] | None,
-    id_set: set[str] | None,
-) -> bool:
-    if type_set is not None and doc.memory_type not in type_set:
-        return False
-    if layer_set is not None and doc.layer not in layer_set:
-        return False
-    return id_set is None or doc.memory_id in id_set
+def _bm25_scores(candidates: list[VectorDocument], terms: Counter[str]) -> dict[str, float]:
+    documents = [_tokenize_terms(doc.summary) for doc in candidates]
+    lengths = [sum(doc.values()) for doc in documents]
+    count = len(documents)
+    avg_len = max(sum(lengths) / count, 1.0)
+    df = Counter(term for doc in documents for term in doc)
+    weights = {
+        term: math.log(1.0 + (count - df[term] + 0.5) / (df[term] + 0.5)) * (1.4 if len(term) >= 2 else 1.0)
+        for term in terms
+    }
+    ceiling = max(sum(weights.values()), 1e-6)
+    scores = {}
+    k1, b = 1.2, 0.75
+    for doc, frequencies, length in zip(candidates, documents, lengths):
+        norm = k1 * (1.0 - b + b * max(length, 1) / avg_len)
+        score = 0.0
+        for term, weight in weights.items():
+            if tf := frequencies.get(term):
+                score += weight * (tf * (k1 + 1.0)) / (tf + norm)
+        if score > 0.0:
+            scores[doc.memory_id] = min(1.0, score / ceiling)
+    return scores
 
 
 def _score_local_documents(
@@ -87,42 +97,10 @@ def _score_local_documents(
             for doc in sorted(candidates, key=lambda item: item.memory_id)[:top_k]
         ]
 
-    doc_terms_list = [_tokenize_terms(doc.summary) for doc in candidates]
-    num_docs = len(candidates)
-    avg_len = sum(sum(c.values()) for c in doc_terms_list) / max(num_docs, 1)
-
-    df: Counter[str] = Counter()
-    for d_terms in doc_terms_list:
-        for term in d_terms:
-            df[term] += 1
-
-    k1 = 1.2
-    b = 0.75
-    lexical_scores: dict[str, float] = {}
-    semantic_scores: dict[str, float] = {}
-
-    max_possible_bm25 = 0.0
-    for term in q_terms:
-        idf = math.log(1.0 + (num_docs - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5))
-        weight = 1.4 if len(term) >= 2 else 1.0
-        max_possible_bm25 += idf * weight
-
-    for doc, d_terms in zip(candidates, doc_terms_list):
-        if use_lexical and q_terms:
-            dl = max(sum(d_terms.values()), 1)
-            raw_bm25 = 0.0
-            for term in q_terms:
-                tf = d_terms.get(term, 0)
-                if tf <= 0:
-                    continue
-                idf = math.log(1.0 + (num_docs - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5))
-                weight = 1.4 if len(term) >= 2 else 1.0
-                denom = tf + k1 * (1.0 - b + b * dl / max(avg_len, 1.0))
-                raw_bm25 += idf * weight * (tf * (k1 + 1.0)) / denom
-            if raw_bm25 > 0.0:
-                lexical_scores[doc.memory_id] = min(1.0, raw_bm25 / max(max_possible_bm25, 1e-6))
-
-        if use_semantic and query_embedding and doc.embedding:
+    lexical_scores = _bm25_scores(candidates, q_terms) if q_terms else {}
+    semantic_scores = {}
+    if use_semantic and query_embedding:
+        for doc in candidates:
             sim = _cosine_similarity(query_embedding, doc.embedding)
             if sim > 0.0:
                 semantic_scores[doc.memory_id] = sim
@@ -185,23 +163,27 @@ class InMemoryVectorStore:
         if not scope_keys:
             return []
         check_scope_limit(scope_keys, max_scopes=self._max_search_scopes)
+        ids = set(memory_ids) if memory_ids is not None else None
+        if ids is not None and not ids:
+            return []
+        types = set(memory_types or ())
+        allowed_layers = set(layers or ())
+        docs = []
         with self._lock:
-            docs: list[VectorDocument] = []
-            for skey in scope_keys:
-                docs.extend(self._partitions.get((skey, index_kind), {}).values())
-
-        filtered = [
-            doc
-            for doc in docs
-            if _matches_scalar_filters(
-                doc,
-                type_set=set(memory_types) if memory_types else None,
-                layer_set=set(layers) if layers else None,
-                id_set=set(memory_ids) if memory_ids is not None else None,
-            )
-        ]
+            for key in scope_keys:
+                bucket = self._partitions.get((key, index_kind), {})
+                if ids is None:
+                    docs.extend(bucket.values())
+                else:
+                    docs.extend(bucket[mid] for mid in ids if mid in bucket)
+        if types or allowed_layers:
+            docs = [
+                doc
+                for doc in docs
+                if (not types or doc.memory_type in types) and (not allowed_layers or doc.layer in allowed_layers)
+            ]
         return _score_local_documents(
-            filtered,
+            docs,
             query=query,
             query_embedding=query_embedding,
             channel=channel,

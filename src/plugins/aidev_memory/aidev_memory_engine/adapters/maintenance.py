@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -153,13 +153,16 @@ class SQLiteMaintenance:
 
     def _persist(self, state: ScopeMaintenanceState, threshold: int | None) -> ScopeMaintenanceState:
         now = utcnow()
-        revisions = tuple((mid, rev) for mid, rev in state.review_revisions if mid in state.review_pending_ids)
+        pending_ids = set(state.review_pending_ids)
+        revisions = tuple((mid, rev) for mid, rev in state.review_revisions if mid in pending_ids)
         state = replace(state, updated_at=now, work_revision=state.work_revision + 1, review_revisions=revisions)
         pending = has_pending(state, threshold if threshold is not None else self.threshold)
+        # 进度只包含标量和不可变元组，序列化时无需逐条深拷贝。
+        payload = encode({field.name: getattr(state, field.name) for field in fields(state)})
         with self.db.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO maintenance VALUES (?,?,?,?)",
-                (state.scope_key, pending, now.timestamp(), encode(asdict(state))),
+                (state.scope_key, pending, now.timestamp(), payload),
             )
         return state
 
