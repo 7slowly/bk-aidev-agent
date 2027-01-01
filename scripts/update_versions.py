@@ -30,7 +30,7 @@ TEMPLATE_VERSION_RULES: dict[str, list[tuple[str, str, str]]] = {
         ("template/builtin/{{cookiecutter.project_name}}/pyproject.toml", r'^version = "[^"]*"$', "template"),
         (
             "template/builtin/{{cookiecutter.project_name}}/pyproject.toml",
-            r'"aidev-agent(?P<agent_extras>\[[^"]+\])?==[^"]*"',
+            r'"aidev-agent(?P<agent_extras>\[[^"]+\])?(?:==| @ git\+)[^"]*"',
             "agent",
         ),
         (
@@ -50,7 +50,7 @@ TEMPLATE_VERSION_RULES: dict[str, list[tuple[str, str, str]]] = {
         ),
         (
             "template/builtin/{{cookiecutter.project_name}}/requirements.txt",
-            r'^"?aidev-agent(?P<agent_extras>\[[^\]"]+\])?==.*"?$',
+            r'^"?aidev-agent(?P<agent_extras>\[[^\]"]+\])?(?:==| @ git\+).*"?$',
             "agent",
         ),
         (
@@ -78,7 +78,7 @@ TEMPLATE_VERSION_RULES: dict[str, list[tuple[str, str, str]]] = {
         ("template/remote/{{cookiecutter.project_name}}/pyproject.toml", r'^version = "[^"]*"$', "template"),
         (
             "template/remote/{{cookiecutter.project_name}}/pyproject.toml",
-            r'"aidev-agent(?P<agent_extras>\[[^"]+\])?==[^"]*"',
+            r'"aidev-agent(?P<agent_extras>\[[^"]+\])?(?:==| @ git\+)[^"]*"',
             "agent",
         ),
         (
@@ -93,7 +93,7 @@ TEMPLATE_VERSION_RULES: dict[str, list[tuple[str, str, str]]] = {
         ),
         (
             "template/remote/{{cookiecutter.project_name}}/requirements.txt",
-            r'^"?aidev-agent(?P<agent_extras>\[[^\]"]+\])?==.*"?$',
+            r'^"?aidev-agent(?P<agent_extras>\[[^\]"]+\])?(?:==| @ git\+).*"?$',
             "agent",
         ),
         (

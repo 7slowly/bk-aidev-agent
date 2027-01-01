@@ -1,12 +1,12 @@
 [project]
 name = "ai-plugin"
-version = "3.2.0rc304"
+version = "3.2.0rc305"
 description = ""
 readme = "readme.md"
 authors = [{ name = "blueking" }]
 requires-python = "~=3.11.9"
 dependencies = [
-    "aidev-agent[opentelemetry]==3.2.0rc304",
+    "aidev-agent[opentelemetry] @ git+https://github.com/7slowly/bk-aidev-agent.git@4ae50c8c8cf20398a2c88c85c48ac32cee236a01#subdirectory=src/agent",
     "aidev-bkplugin==3.2.0rc304",
     "aidev-wxbot==3.2.0rc304",
     "aidev-ai-blueking==3.2.0b11",

@@ -147,6 +147,25 @@ def create_repo_fixture(repo_root: Path) -> None:
     )
 
 
+def test_release_replaces_pinned_agent_source(tmp_path):
+    module = load_update_versions_module()
+    create_repo_fixture(tmp_path)
+    template = tmp_path / "template/builtin/{{cookiecutter.project_name}}"
+    files = [template / "pyproject.toml", template / "requirements.txt"]
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        pinned = "aidev-agent[opentelemetry] @ git+https://example.invalid/agent.git@abc#subdirectory=src/agent"
+        path.write_text(
+            text.replace("aidev-agent[opentelemetry]==1.1.0b12", pinned).replace(
+                "aidev-agent[opentelemetry]==1.1.0b13", pinned
+            ),
+            encoding="utf-8",
+        )
+    module.update_repo_versions(tmp_path, "3.2.0", templates="builtin")
+    for path in files:
+        assert "aidev-agent[opentelemetry]==3.2.0" in path.read_text(encoding="utf-8")
+
+
 def test_update_repo_versions_updates_all_target_files(tmp_path):
     module = load_update_versions_module()
     repo_root = tmp_path / "repo"
