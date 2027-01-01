@@ -189,6 +189,7 @@ class MemoryRuntime:
         max_profiles: int = 12,
         max_memories: int = 5,
         max_context_chars: int = 4000,
+        revision: str = "",
         max_query_chars: int = 2000,
         enable_prefetch_search: bool = True,
         failure_cooldown_seconds: float = FAILURE_COOLDOWN_SECONDS,
@@ -216,6 +217,9 @@ class MemoryRuntime:
         self.l0_cache: L0SnapshotCache = l0_cache if l0_cache is not None else L0SnapshotCache()
         self._context_id: str | None = None
         self._cache_scope: int | str = cache_scope if cache_scope is not None else id(self.transport)
+        self.revision = revision
+        if revision:
+            self._cache_scope = f"{self._cache_scope}:{revision}"
         self.best_effort = best_effort
         self.max_profiles = min(MAX_PROFILES_LIMIT, max(1, int(max_profiles)))
         self.max_memories = min(MAX_MEMORIES_LIMIT, max(1, int(max_memories)))
@@ -240,6 +244,7 @@ class MemoryRuntime:
             agent_code,
             self.request_timeout,
             write_timeout=self.write_timeout,
+            revision=self.revision,
         )
 
     def _cooldown_key(self, ctx: dict[str, Any], username: str) -> CooldownKey:

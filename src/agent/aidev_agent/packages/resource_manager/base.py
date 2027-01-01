@@ -57,7 +57,9 @@ if TYPE_CHECKING:
 
 _logger = getLogger(__name__)
 
-_MEMORY_ALLOWED_HEADERS = frozenset({"x-request-id", "traceparent", "tracestate", "accept-language"})
+_MEMORY_ALLOWED_HEADERS = frozenset(
+    {"x-request-id", "traceparent", "tracestate", "accept-language", "x-memory-revision"}
+)
 _MEMORY_FORBIDDEN_SUBPATH_ROOTS = frozenset(
     {"admin", "internal", "api-keys", "buckets", "scopes", "outbox", "team", "dream"}
 )

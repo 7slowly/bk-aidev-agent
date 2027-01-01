@@ -1749,6 +1749,7 @@ class ChatCompletionAgent(BaseModel):
                 messages,
                 agent_code=self.memory_agent_code or (self.agent_info or {}).get("agent_code", ""),
                 memory_settings=(self.agent_info or {}).get("memory_settings"),
+                memory_revision=(self.agent_info or {}).get("memory_revision", ""),
             )
         self._tool_usage = None
         if self.tool_popularity_store is not None and settings.BKAI_TOOL_POPULARITY_ENABLED:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
 from aidev_agent.config import settings
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.packages.resource_manager.base import BaseResourceManager
@@ -16,7 +18,6 @@ from aidev_agent.services.agent.memory import (
     reset_memory_runtime_caches,
     session_date,
 )
-from langchain_core.messages import AIMessage, HumanMessage
 from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
@@ -434,3 +435,41 @@ def test_independent_read_save_and_learning(manager):
     assert not writer.allow_auto_write
     writer.prepare({})
     manager.memory_request.assert_not_called()
+
+
+def test_chat_uses_published_memory_revision_for_reads_and_learning(manager):
+    agent = ChatCompletionAgent(
+        memory_agent_code="helper",
+        chat_model=MockChatModel(responses=["已完成"]),
+        resource_manager=manager,
+        executor_info={"executor": "alice"},
+        thread_id="revision",
+        agent_info={"memory_settings": {"enabled": True, "max_memories": 7}, "memory_revision": "helper:3"},
+    )
+    messages = [HumanMessage(id="request", content="记住我的偏好")]
+    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
+    graph.invoke({"messages": messages}, config)
+    requests = {c.args[1]: c.kwargs for c in manager.memory_request.call_args_list}
+    assert {"context", "search", "sessions/rounds"} <= requests.keys()
+    assert requests["search"]["payload"]["top_k"] == 7
+    assert all(req["headers"] == {"X-Memory-Revision": "helper:3"} for req in requests.values())
+
+
+def test_new_revision_does_not_reuse_previous_prepared_memory(manager):
+    msg = HumanMessage(id="q", content="发布流程")
+    state = {"messages": [msg]}
+
+    def build(revision):
+        return automatic_memory(
+            manager,
+            "alice",
+            "same",
+            [],
+            [msg],
+            agent_code="helper",
+            memory_settings={"enabled": True},
+            memory_revision=revision,
+        )
+
+    state.update(build("helper:3").prepare(state, {}))
+    assert build("helper:4").prepared_context(state, {}) is None

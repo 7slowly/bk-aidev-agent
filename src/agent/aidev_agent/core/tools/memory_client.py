@@ -147,6 +147,7 @@ class MemoryClient:
     agent_code: str
     timeout: float
     write_timeout: float | None = None
+    revision: str = ""
 
     @property
     def _effective_write_timeout(self) -> float:
@@ -167,6 +168,7 @@ class MemoryClient:
             agent_code=self.agent_code,
             payload=payload,
             timeout=self.timeout if timeout is None else timeout,
+            **({"headers": {"X-Memory-Revision": self.revision}} if self.revision else {}),
         )
 
     def context(self, max_profiles: int, max_bytes: int | None = None) -> dict[str, Any]:

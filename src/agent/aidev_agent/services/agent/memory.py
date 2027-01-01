@@ -166,6 +166,7 @@ def automatic_memory(
     *,
     agent_code: str = "",
     memory_settings: dict | None = None,
+    memory_revision: str = "",
     l0_cache: L0SnapshotCache | None = None,
     cooldown: FailureCooldown | None = None,
 ) -> MemoryRuntime | None:
@@ -221,6 +222,7 @@ def automatic_memory(
         return MemoryRuntime(
             lambda config: context,
             transport=manager,
+            revision=memory_revision,
             enable_reference_audit=enable_reference_audit,
             read_only=read_only or not can_save,
             can_read=can_read,

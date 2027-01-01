@@ -45,6 +45,14 @@ class MemoryPromptMiddleware:
         catalog_text = str(prepared.get("catalog_text") or "").strip()
         hits = prepared.get("hits") or []
 
+        # 两个插槽共用字符预算，优先保留本轮命中。极短预算下直接展示首条摘要，避免截断记忆编号。
+        budget = self.runtime.max_context_chars
+        hits_text = format_hits_text(hits)
+        if len(hits_text) > budget:
+            lines = hits_text[:budget].rsplit("\n", 1)
+            hits_text = lines[0] if len(lines) > 1 else hits[0]["summary"][:budget]
+        remaining = budget - len(hits_text)
+
         l0_slot = "{{ memory_l0_context }}" if is_jinja else "{memory_l0_context}"
         l0_parts: list[str] = []
         profiles_text = format_profiles_text(profiles)
@@ -60,12 +68,10 @@ class MemoryPromptMiddleware:
             + "\n"
             + l0_slot
         )
-        ctx.variables["memory_l0_context"] = "\n\n".join(l0_parts) if l0_parts else "暂无已沉淀的长期记忆。"
+        l0_text = "\n\n".join(l0_parts) if l0_parts else "暂无已沉淀的长期记忆。"
+        ctx.variables["memory_l0_context"] = l0_text[:remaining]
 
-        if hits:
-            hits_text = format_hits_text(hits)
-            if not hits_text:
-                return
+        if hits_text:
             l1_slot = "{{ memory_l1_context }}" if is_jinja else "{memory_l1_context}"
             l1_block = (
                 "# 本轮记忆候选命中（L1 检索结果）\n"

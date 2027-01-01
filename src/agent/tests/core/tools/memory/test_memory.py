@@ -908,6 +908,7 @@ def test_base_resource_manager_memory_request_hardening():
         payload={"query": "hello"},
         headers={
             "X-Request-Id": "req-123",
+            "X-Memory-Revision": "ag-1:4",
             "traceparent": "00-abc-def-01",
             "Accept-Language": "zh-CN",
             "X-BKAIDEV-USER": "mallory",
@@ -933,6 +934,7 @@ def test_base_resource_manager_memory_request_hardening():
         "traceparent": "00-abc-def-01",
         "Accept-Language": "zh-CN",
         "X-Memory-User": "alice",
+        "X-Memory-Revision": "ag-1:4",
     }
     assert post_kwargs["timeout"] == 3.0
 
@@ -1329,3 +1331,24 @@ def test_cold_start_zero_memory_still_injects_stable_tool_guidance_and_blocks_pr
     for forbidden in ("dream/run", "catalog/rebuild", "scopes/drain", "team/records"):
         with pytest.raises(ValueError, match="Forbidden memory subpath"):
             BaseResourceManager._validate_memory_subpath(forbidden)
+
+
+@pytest.mark.parametrize("limit", [1, 7, 80, 4000])
+def test_total_memory_prompt_budget_includes_profiles_catalog_conditions_and_labels(limit):
+    runtime = _make_runtime(InMemoryMemoryTransport(), max_context_chars=limit)
+    state = {"messages": [HumanMessage(id="q", content="MySQL 版本")]}
+    state.update(runtime.prepare(state, {}))
+    state["memory"]["hits"][0]["conditions"] = "上线前" * 40
+    state["memory"]["catalog_text"] = "目录内容" * 50
+    ctx = SimpleNamespace(
+        state=state,
+        config={},
+        prompt_slots=SimpleNamespace(system="", human="", template_format="f-string"),
+        variables={},
+    )
+    MemoryPromptMiddleware(runtime)(ctx, lambda: None)
+    l0 = ctx.variables["memory_l0_context"]
+    l1 = ctx.variables["memory_l1_context"]
+    assert l1 and len(l0) + len(l1) <= limit
+    if limit == 4000:
+        assert "目录内容" in l0 and "上线前" in l1
