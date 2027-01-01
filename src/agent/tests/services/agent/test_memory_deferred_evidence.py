@@ -18,7 +18,7 @@ from aidev_agent.utils.message_metadata import AssistantCompletionTimestamp
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
 from langchain_core.tools import StructuredTool
-from tests.services.agent.memory_runtime import personal_memory
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 
 def pending_answer(kind):
@@ -70,16 +70,7 @@ def test_native_deferred_tool_request_is_not_reloaded_as_completed_answer(kind, 
 
 @pytest.fixture
 def memory_manager():
-    manager = MagicMock()
-    manager.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    return manager
+    return make_memory_manager()
 
 
 def test_next_successful_round_excludes_the_native_pending_tool_request(memory_manager):
@@ -87,7 +78,7 @@ def test_next_successful_round_excludes_the_native_pending_tool_request(memory_m
     record = persist_answer(tool, answer, "external")
     runtime = personal_memory(memory_manager, "alice", "session", [record], [], agent_code="agent")
     runtime.complete({"messages": [AIMessage(id="final", content="Confirmed answer")]}, {})
-    sent = memory_manager.complete_memory_round.call_args.args[0]["context"]["messages"]
+    sent = ingested_messages(memory_manager)
     assert [message["message_id"] for message in sent] == ["final"]
 
 
@@ -163,15 +154,16 @@ def test_native_answer_eligibility_survives_display_fallback(memory_manager, con
     current = personal_memory(memory_manager, "alice", "session", [], [], agent_code="agent")
     current.complete({"messages": [answer]}, {})
     if content.strip():
-        memory_manager.complete_memory_round.assert_called_once()
+        assert len(ingested_messages(memory_manager)) == 1
         expected_ids = ["next"]
     else:
-        memory_manager.complete_memory_round.assert_not_called()
+        assert ingested_messages(memory_manager) == []
         assert record["builtin_property"]["memory_source_complete"] is False
         expected_ids = ["next"]
+    memory_manager.ingested_records.clear()
     following = personal_memory(memory_manager, "alice", "session", [record], [], agent_code="agent")
     following.complete({"messages": [AIMessage(id="next", content="Hello")]}, {})
-    sent = memory_manager.complete_memory_round.call_args.args[0]["context"]["messages"]
+    sent = ingested_messages(memory_manager)
     assert [message["message_id"] for message in sent] == expected_ids
     assert [message["text"] for message in sent] == ["Hello"]
-    assert bool(following.tool_source_provider("assistant")) is bool(content.strip())
+    assert bool(completed_history([record], "session")) is bool(content.strip())

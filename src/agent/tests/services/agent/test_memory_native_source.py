@@ -13,14 +13,14 @@ from aidev_agent.core.ag_ui.types import SessionPersistenceEventNames
 from aidev_agent.core.nodes.model.model_chain import _build_model_chain
 from aidev_agent.core.nodes.model.pydantic_models import ModelChainState, ProcessorContext
 from aidev_agent.core.nodes.model.quality_gate import QualityGate
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime, is_complete_ai_message
+from aidev_agent.core.tools.memory import MemoryRuntime, is_complete_ai_message
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
 from aidev_agent.services.agent.memory import completed_history
 from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from requests import Response
-from tests.services.agent.memory_runtime import personal_memory
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 
 def build_chain(text, structured, promote):
@@ -93,16 +93,7 @@ def persisted_events(events):
 
 
 def source_manager():
-    manager = MagicMock()
-    manager.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    return manager
+    return make_memory_manager()
 
 
 @pytest.mark.parametrize(
@@ -118,24 +109,24 @@ def test_hidden_inline_reasoning_is_not_memory_evidence(mode, tag):
     rows, manager = persisted_events(events), source_manager()
     runtime = personal_memory(manager, "alice", "s", [], [], agent_code="agent")
     runtime.complete({"messages": [answer]}, {})
-    sent = manager.complete_memory_round.call_args.args[0]["context"]["messages"]
+    sent = ingested_messages(manager)
     restored = completed_history(
         [{**row, "builtin_property": row["property"]["builtin_property"]} for row in rows], "s"
     )
-    assert restored == sent
+    assert [m["text"] for m in restored] == [m["text"] for m in sent]
     assert len(sent) == 1
     assert sent[0]["text"] == (public if mode == "structured" else "\n\n" + public)
     assert rows[0]["content"] == text  # The displayed response remains intact.
     ledger = [{**row, "builtin_property": row["property"]["builtin_property"]} for row in rows]
-    runtime = personal_memory(manager, "alice", "s", ledger, [], agent_code="agent")
+    next_manager = source_manager()
+    runtime = personal_memory(next_manager, "alice", "s", ledger, [], agent_code="agent")
     runtime.complete({"messages": [AIMessage(id="next", content="Next answer")]}, {})
-    replayed = manager.complete_memory_round.call_args.args[0]["context"]["messages"][0]
-    assert replayed["message_id"] == "next"
-    assert runtime.tool_source_provider("assistant") == sent  # Only explicit selection reuses the original source.
+    replayed = ingested_messages(next_manager)
+    assert [item["message_id"] for item in replayed] == ["next"]
 
     audit = MagicMock()
     audit.invoke.return_value = AIMessage(content='{"memory_ids":[]}')
-    reference = PersonalMemoryRuntime(lambda _: {}, reference_model=audit)
+    reference = MemoryRuntime(lambda _: {}, reference_model=audit)
     assert reference.referenced_ids(answer, [{"memory_id": "unused", "text": "The user lives in Berlin."}]) == []
     audited = json.loads(audit.invoke.call_args.args[0][-1].content)
     assert audited["answer"] == sent[0]["text"]

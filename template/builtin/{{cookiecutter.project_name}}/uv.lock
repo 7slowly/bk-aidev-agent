@@ -16,7 +16,7 @@ wheels = [
 
 [[package]]
 name = "ai-plugin"
-version = "3.2.0rc304"
+version = "3.2.0rc305"
 source = { editable = "." }
 dependencies = [
     { name = "aidev-agent", extra = ["opentelemetry"] },
@@ -51,7 +51,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aidev-agent", extras = ["opentelemetry"], specifier = "==3.2.0rc304" },
+    { name = "aidev-agent", extras = ["opentelemetry"], git = "https://github.com/7slowly/bk-aidev-agent.git?subdirectory=src%2Fagent&rev=4ae50c8c8cf20398a2c88c85c48ac32cee236a01" },
     { name = "aidev-ai-blueking", specifier = "==3.2.0b7" },
     { name = "aidev-bkplugin", specifier = "==3.2.0rc304" },
     { name = "aidev-wxbot", specifier = "==3.2.0rc304" },
@@ -83,8 +83,8 @@ dev = [
 
 [[package]]
 name = "aidev-agent"
-version = "3.2.0rc304"
-source = { registry = "https://pypi.org/simple" }
+version = "3.2.0rc305"
+source = { git = "https://github.com/7slowly/bk-aidev-agent.git?subdirectory=src%2Fagent&rev=4ae50c8c8cf20398a2c88c85c48ac32cee236a01#4ae50c8c8cf20398a2c88c85c48ac32cee236a01" }
 dependencies = [
     { name = "ag-ui-protocol" },
     { name = "asgiref" },
@@ -115,10 +115,6 @@ dependencies = [
     { name = "urllib3" },
     { name = "werkzeug" },
     { name = "wrapt" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/c2/c5d618a85f726e0a031bbd3dfa4b170479c5c12dffbeea6efdd7b76d5786/aidev_agent-3.2.0rc304.tar.gz", hash = "sha256:26dfecfe103bfce7aadccca7ba106b1610b50a08370bd8b956c9fdee66e681b3", size = 1852112, upload-time = "2026-12-17T07:46:03.553Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/2d/52545db36d6720c1c5e4be64700a15bcdcd9504b26ca1d3f1261cb79bbc9/aidev_agent-3.2.0rc304-py3-none-any.whl", hash = "sha256:0980f49083dcc01acedee6b905da48ba743c64486c98b5ee5c80cf896f0d1e7f", size = 1081310, upload-time = "2026-12-17T07:46:08.036Z" },
 ]
 
 [package.optional-dependencies]

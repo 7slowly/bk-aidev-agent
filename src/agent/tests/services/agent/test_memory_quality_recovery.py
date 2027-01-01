@@ -17,7 +17,7 @@ from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
-from tests.services.agent.memory_runtime import personal_memory
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 FINAL = "Final answer: the user lives in Paris."
 
@@ -69,16 +69,7 @@ def ledger():
 
 @pytest.fixture
 def manager():
-    resource = MagicMock()
-    resource.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    return resource
+    return make_memory_manager()
 
 
 def recovery_chain(first, promote, outcome):
@@ -138,9 +129,9 @@ def test_recovery_eligibility_survives_history_reload(ledger, manager, asynchron
     assert [item["text"] for item in completed_history(history, "session")] == expected
     current = personal_memory(manager, "alice", "session", [], [], agent_code="agent")
     current.complete({"messages": [answer]}, {})
-    assert manager.complete_memory_round.call_count == bool(expected)
+    assert len(ingested_messages(manager)) == (1 if expected else 0)
+    manager.ingested_records.clear()
     following = personal_memory(manager, "alice", "session", history, [], agent_code="agent")
     following.complete({"messages": [AIMessage(id="next", content="Next completed answer")]}, {})
-    sent = manager.complete_memory_round.call_args.args[0]["context"]["messages"]
-    assert [item["text"] for item in following.tool_source_provider("assistant")] == expected
+    sent = ingested_messages(manager)
     assert [item["text"] for item in sent] == ["Next completed answer"]

@@ -29,22 +29,15 @@ from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
 from aidev_agent.utils.message_metadata import AssistantCompletionTimestamp
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
-from tests.services.agent.memory_runtime import personal_memory
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager, personal_memory
 
 STAMP = "2026-10-21T00:00:00+00:00"
 
 
 @pytest.fixture
 def review_manager():
-    manager = MagicMock(username="alice")
-    manager.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "child-agent",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
+    manager = make_memory_manager()
+    manager.username = "alice"
     return manager
 
 
@@ -90,13 +83,13 @@ def finalization_event(payload, kind):
     return CustomEvent(type=EventType.CUSTOM, name=name, value=payload)
 
 
-@pytest.mark.parametrize("agent_code", [None, "", " \t", 17, True, [], {}])
-def test_invalid_discovery_agent_never_constructs_authenticated_client(agent_code, monkeypatch):
+@pytest.mark.parametrize("username", [None, "", " \t"])
+def test_invalid_username_never_constructs_authenticated_client(username, monkeypatch):
     manager = BaseResourceManager(app_code="app", app_secret="test-secret")
     client = MagicMock()
     monkeypatch.setattr(manager, "_memory_client", client)
-    with pytest.raises(ValueError, match="agent code"):
-        manager.memory_schemas(username="alice", agent_code=agent_code)
+    with pytest.raises(ValueError, match="username"):
+        manager.memory_request("POST", "context", username=username, agent_code="child-agent")
     client.assert_not_called()
 
 
@@ -125,9 +118,10 @@ def test_malformed_finalization_cannot_promote_persisted_evidence(review_ledger,
     writer._do_update_content.assert_not_called()
     assert completed_history(records, "session-1") == []
     for index in range(2):
+        review_manager.ingested_records.clear()
         runtime = personal_memory(review_manager, "alice", "session-1", records, [], agent_code="child-agent")
         runtime.complete({"messages": [AIMessage(id=f"next-{index}", content="Next answer")]}, {})
-        sent = review_manager.complete_memory_round.call_args.args[0]["context"]["messages"]
+        sent = ingested_messages(review_manager)
         assert [message["message_id"] for message in sent] == [f"next-{index}"]
 
 
@@ -239,7 +233,6 @@ def review_chat_builder(monkeypatch):
 def test_chat_build_context_selects_memory_scope_consumed_by_the_real_runtime(
     review_chat_builder, review_manager, agent_code
 ):
-    review_manager.memory_schemas.return_value["agent_code"] = agent_code
     ctx = AgentBuildContext(agent_code, AgentType.CHAT, review_manager, session_code="session-1", username="alice")
     agent = ChatCompletionAgent(memory_agent_code="stale-agent").build(ctx)
     agent.agent_info = {
@@ -250,14 +243,12 @@ def test_chat_build_context_selects_memory_scope_consumed_by_the_real_runtime(
     executor = MagicMock()
     agent.agent_cls = executor
     agent._get_agent([HumanMessage(id="user-1", content="Hi")], execute_kwargs=ExecuteKwargs(executor="wrong-user"))
-    runtime = executor.get_agent_executor.call_args.kwargs["personal_memory_runtime"]
+    runtime = executor.get_agent_executor.call_args.kwargs["memory_runtime"]
     assert agent.memory_agent_code == agent_code
     assert runtime.context({})[1]["agent_code"] == agent_code
-    review_manager.memory_schemas.assert_called_once_with(username="alice", agent_code=agent_code, timeout=2)
     runtime.complete({"messages": [AIMessage(id="answer-1", content="Answer")]}, {})
-    payload = review_manager.complete_memory_round.call_args.args[0]
-    assert payload["agent_code"] == agent_code
-    assert review_manager.complete_memory_round.call_args.kwargs["username"] == "alice"
+    assert review_manager.ingested_records[-1]["agent_code"] == agent_code
+    assert review_manager.ingested_records[-1]["username"] == "alice"
 
 
 def test_completion_callback_ignores_non_assistant_generations_without_corrupting_them():

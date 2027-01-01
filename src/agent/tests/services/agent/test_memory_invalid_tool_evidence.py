@@ -5,20 +5,21 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from aidev_agent.core.ag_ui.event_builders import build_model_end_payload
-from aidev_agent.core.nodes.model.model_chain import _build_model_chain
-from aidev_agent.core.nodes.model.pydantic_models import ModelChainState, ProcessorContext
-from aidev_agent.core.nodes.model.quality_gate import QualityGate
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime, is_complete_ai_message
-from aidev_agent.packages.langchain_core.models.mock import MockChatModel
-from aidev_agent.services.agent.memory import completed_history
-from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
-from aidev_agent.utils.message_metadata import finalize_memory_source
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import StructuredTool
 from langchain_openai.chat_models.base import _convert_dict_to_message
+
+from aidev_agent.core.ag_ui.event_builders import build_model_end_payload
+from aidev_agent.core.nodes.model.model_chain import _build_model_chain
+from aidev_agent.core.nodes.model.pydantic_models import ModelChainState, ProcessorContext
+from aidev_agent.core.nodes.model.quality_gate import QualityGate
+from aidev_agent.core.tools.memory import MemoryRuntime, is_complete_ai_message
+from aidev_agent.packages.langchain_core.models.mock import MockChatModel
+from aidev_agent.services.agent.memory import completed_history
+from aidev_agent.services.event_handlers.agui_writer import AGUISessionWriter
+from aidev_agent.utils.message_metadata import finalize_memory_source
 
 from .test_memory_callback_order import CaptureBeforeStamp
 
@@ -64,9 +65,9 @@ def make_chain():
 
 def assert_no_completion(answer):
     manager, provider = MagicMock(), MagicMock()
-    PersonalMemoryRuntime(provider, manager=manager).complete({"messages": [answer]}, {})
+    MemoryRuntime(provider, transport=manager).complete({"messages": [answer]}, {})
     provider.assert_not_called()
-    manager.complete_memory_round.assert_not_called()
+    manager.memory_request.assert_not_called()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

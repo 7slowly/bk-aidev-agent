@@ -3,10 +3,11 @@
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.tools import BaseTool
+
 from aidev_agent.config import settings
 from aidev_agent.core.graphs.react.graph import ReActAgentBuilder
 from aidev_agent.pydantic_models import AgentExecutorKwargs, SecuritySettings
-from langchain_core.tools import BaseTool
 
 
 class MemoryTestTool(BaseTool):
@@ -22,10 +23,10 @@ def test_memory_tools_are_directly_available_and_keep_names(monkeypatch, lazy):
     monkeypatch.setitem(settings._resolved, "BKAI_TOOL_LAZY_LOADING_ENABLED", lazy)
     monkeypatch.setitem(settings._resolved, "BKAI_TOOL_LAZY_LOADING_THRESHOLD", 1)
     monkeypatch.setitem(settings._resolved, "BKAI_TOOL_NAME_DEDUPE_ENABLED", True)
-    memory = [MemoryTestTool(name=name) for name in ("memory_search", "memory_write", "memory_update")]
+    memory = [MemoryTestTool(name=name) for name in ("memory_search", "memory_save", "memory_browse")]
     runtime = MagicMock()
     runtime.make_tools.return_value = memory
-    builder = ReActAgentBuilder().enable_personal_memory(runtime).set_enable_ask_user_question_tool(False)
+    builder = ReActAgentBuilder().enable_memory(runtime).set_enable_ask_user_question_tool(False)
     external = [MemoryTestTool(name="memory_search"), MemoryTestTool(name="external")]
     tools, builtin, catalog = builder._prepare_agent_tools(extra_tools=external, langchain_middleware=())
     assert all(any(tool is item for tool in tools) for item in memory)
@@ -46,7 +47,7 @@ def test_model_option_overrides_preserve_memory_source_tracking(mocker, enabled)
         .set_bkai_options(AgentExecutorKwargs(security_settings=SecuritySettings()))
     )
     if enabled:
-        builder.enable_personal_memory(MagicMock())
+        builder.enable_memory(MagicMock())
     builder._prepare_agent_model_node(
         llm=MagicMock(), non_thinking_llm=None, judge_llm=None, tools=[], node_options_kwargs={"token_limit": 4096}
     )

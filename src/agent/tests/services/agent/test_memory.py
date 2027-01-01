@@ -1,410 +1,476 @@
+"""标准 SDK 对话入口 `automatic_memory` / `completed_history` / `session_date` 单测。"""
+
+from __future__ import annotations
+
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
 
 import pytest
-from aidev_agent.core.nodes.model import convert_chat_history_to_messages
+from langchain_core.messages import AIMessage, HumanMessage
+
+from aidev_agent.config import settings
 from aidev_agent.packages.langchain_core.models.mock import MockChatModel
-from aidev_agent.pydantic_models import ChatPrompt, ExecuteKwargs
+from aidev_agent.packages.resource_manager.base import BaseResourceManager
+from aidev_agent.pydantic_models import ExecuteKwargs
 from aidev_agent.services.agent.chat import ChatCompletionAgent
-from aidev_agent.services.agent.memory import automatic_personal_memory, completed_history, session_date
-from aidev_agent.services.event_handlers.base import BaseSessionWriter
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from tests.services.agent.memory_runtime import personal_memory
+from aidev_agent.services.agent.memory import (
+    automatic_memory,
+    completed_history,
+    reset_memory_runtime_caches,
+    session_date,
+)
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
 @pytest.fixture
 def manager():
-    result = MagicMock(username="alice")
-    result.memory_schemas.return_value = [
-        {
-            "function": {
-                "name": name,
-                "description": "Memory tool",
-                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    return make_memory_manager(
+        search_items=[
+            {
+                "record": {
+                    "memory_id": f"m-{i}",
+                    "memory_type": "fact",
+                    "bucket_type": "user",
+                    "summary": f"fact-{i}",
+                },
+                "composite_score": 0.9 - i * 0.05,
+                "has_details": False,
+                "source_label": "[来自本智能体]",
             }
-        }
-        for name in ["memory_write", "memory_update", "memory_search"]
-    ]
-    result.memory_schemas.return_value = {
-        "enabled": True,
-        "agent_code": "agent-a",
-        "schemas": result.memory_schemas.return_value,
-    }
-    result.memory_tool.return_value = {"hits": []}
-    return result
-
-
-def make_runtime(manager, history=None):
-    return personal_memory(
-        manager, "alice", "session-1", history or [], [HumanMessage(content="Hi", id="u-1")], agent_code="agent-a"
+            for i in range(6)
+        ]
     )
 
 
-@pytest.mark.parametrize("settings", [None, {}])
-def test_unconfigured_memory_settings_skip_runtime(manager, settings):
-    runtime = automatic_personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=settings)
+@pytest.mark.parametrize("settings", [None, {}, {"enabled": False}])
+def test_disabled_or_missing_settings_returns_none(manager, settings):
+    runtime = automatic_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=settings)
     assert runtime is None
-    manager.memory_schemas.assert_not_called()
+    manager.memory_request.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "limits,count,chars",
-    [
-        ({"max_memories": 5}, 5, 20),
-        ({"max_context_chars": 9}, 3, 9),
-        ({"max_memories": 1, "max_context_chars": 9}, 1, 4),
-        ({"max_memories": None, "max_context_chars": None}, 3, 12),
-    ],
-)
-def test_selected_agent_budget_controls_actual_injection(manager, limits, count, chars):
-    platform_limits = {"max_memories": 3, "max_context_chars": 4000, "max_query_chars": 10}
-    manager.memory_schemas.return_value["prefetch"] = platform_limits
-    manager.memory_tool.return_value = {"hits": [{"memory_id": str(i), "text": "fact", "score": 0.1} for i in range(6)]}
-    message = HumanMessage(content="A longer question", id="user-1")
-    runtime = personal_memory(
-        manager, "alice", "session-1", [], [message], agent_code="agent-a", memory_settings=limits
-    )
-    hits = runtime.prepare({"messages": [message]}, {})["personal_memory"]["hits"]
-    assert len(hits) == count and sum(len(hit["text"]) for hit in hits) == chars
-    assert manager.memory_tool.call_args.args[0]["call"]["query"] == message.content[:10]
-    assert platform_limits == {"max_memories": 3, "max_context_chars": 4000, "max_query_chars": 10}
-
-
-@pytest.mark.parametrize("value", [0, -1, True, 1.5, "5"])
-def test_invalid_selected_agent_budget_fails_open(manager, value):
-    runtime = personal_memory(
-        manager, "alice", "session-1", [], [], agent_code="agent-a", memory_settings={"max_memories": value}
-    )
-    assert runtime is None
-    manager.memory_tool.assert_not_called()
-
-
-def test_draft_and_released_limits_do_not_share_runtime_policy(manager):
-    policy = manager.memory_schemas.return_value
-    first = personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"max_memories": 1})
-    second = personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"max_memories": 6})
-    assert first.policy["prefetch"]["max_memories"] == 1
-    assert second.policy["prefetch"]["max_memories"] == 6
-    assert "prefetch" not in policy
-
-
-@pytest.mark.parametrize("username", [None, "", "   "])
-def test_missing_user_skips_discovery(manager, username):
-    assert personal_memory(manager, username, "s", [], [], agent_code="agent-a") is None
-    manager.memory_schemas.assert_not_called()
-
-
-@pytest.mark.parametrize("error", [ConnectionError("not deployed"), TimeoutError("unavailable"), ValueError("invalid")])
-def test_unavailable_platform_skips_memory(manager, error):
-    manager.memory_schemas.side_effect = error
-    assert make_runtime(manager) is None
-    manager.memory_schemas.assert_called_once_with(username="alice", agent_code="agent-a", timeout=2)
-
-
-def test_invalid_schemas_skip_memory(manager):
-    manager.memory_schemas.return_value = []
-    assert make_runtime(manager) is None
-
-
-def test_current_input_preserves_host_text_without_historical_extraction(manager):
-    history = [
-        ChatPrompt(id="old", role="user", content="Original text", created_at="2026-10-01T12:00:00Z"),
-        ChatPrompt(id="a", role="assistant", content="Partial", status="error"),
-    ]
-    runtime = personal_memory(
-        manager,
-        "alice",
-        "session-1",
-        history,
-        [HumanMessage(content="Transformed history", id="old"), HumanMessage(content="Hi", id="u-1")],
+def test_unprivileged_user_returns_none_with_zero_tools_and_zero_rtt():
+    unprivileged = make_memory_manager(enabled_for_user=False)
+    runtime = automatic_memory(
+        unprivileged,
+        "bob",
+        "s",
+        [],
+        [HumanMessage(id="u-1", content="Hello")],
         agent_code="agent-a",
+        memory_settings={"enabled": True},
     )
-    username, context = runtime.context({})
-    assert username == "alice" and context["session_date"] == "2026-10-01"
-    assert [item["text"] for item in context["messages"]] == ["Hi"]
-    runtime.complete(
-        {"messages": [HumanMessage(content="Transformed", id="u-1"), AIMessage(content="Hello", id="a-1")]}, {}
-    )
-    snapshot = manager.complete_memory_round.call_args.args[0]["context"]["messages"]
-    assert [item["text"] for item in snapshot] == ["Hi", "Hello"]
+    assert runtime is None
+    unprivileged.memory_enabled_for_user.assert_called_once_with("bob")
+    unprivileged.memory_request.assert_not_called()
 
-
-def test_legacy_ledger_ids_are_stable():
-    records = [{"role": "user", "content": "Hi"}]
-    assert completed_history(records, "s") == completed_history(records, "s")
-    assert completed_history(records, "s") != completed_history(records, "other")
-
-
-@pytest.mark.parametrize("timestamp", ["2026-10-09T08:00:00Z", datetime(2026, 10, 9, 8, tzinfo=timezone.utc)])
-def test_multiday_history_retains_each_message_time(manager, timestamp):
-    history = [
-        {"id": "old", "role": "user", "content": "Hi", "created_at": "2026-10-01T08:00:00Z"},
-        {"id": "new", "role": "user", "content": "Meeting tomorrow", "created_at": timestamp},
-    ]
-    runtime = personal_memory(manager, "alice", "s", history, [], agent_code="agent-a")
-    _, context = runtime.context({})
-    assert context["session_date"] == "2026-10-01"
-    assert context["messages"][-1]["timestamp"] == "2026-10-09T08:00:00+00:00"
-
-
-@pytest.mark.parametrize("created_at", [None, "invalid", 123])
-def test_invalid_created_at_falls_back_to_timestamp(created_at):
-    history = [{"role": "user", "content": "Hello", "created_at": created_at, "timestamp": "2026-10-09T08:00:00+08:00"}]
-    assert completed_history(history, "s")[0]["timestamp"] == "2026-10-09T08:00:00+08:00"
-
-
-def test_tool_failure_does_not_interrupt_chat(manager):
-    runtime = make_runtime(manager)
-    manager.memory_tool.side_effect = ConnectionError("unavailable")
-    tool = next(tool for tool in runtime.make_tools() if tool.name == "memory_search")
-    assert "temporarily unavailable" in tool.invoke({"query": "Python"})
-
-
-def test_callback_failure_does_not_interrupt_answer(manager):
-    runtime = make_runtime(manager)
-    manager.complete_memory_round.side_effect = ConnectionError("unavailable")
-    assert runtime.complete({"messages": [AIMessage(content="Hello", id="a-1")]}, {}) == {}
-    assert manager.complete_memory_round.call_args.kwargs == {"username": "alice", "timeout": 2}
-
-
-def test_standard_chat_skips_memory_without_settings(manager):
+    # 端到端通过 ChatCompletionAgent 确认零记忆工具与零记忆图节点注入
     agent = ChatCompletionAgent(
         memory_agent_code="agent-a",
-        chat_model=MockChatModel(responses=["Hello"]),
-        resource_manager=manager,
-        executor_info={"executor": "alice"},
-        thread_id="session-1",
-    )
-    messages = [HumanMessage(content="Hi", id="u-1")]
-    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
-    assert graph.invoke({"messages": messages}, config)["messages"][-1].content == "Hello"
-    manager.memory_schemas.assert_not_called()
-    manager.complete_memory_round.assert_not_called()
-
-
-def test_standard_chat_enables_memory_when_configured(manager):
-    agent = ChatCompletionAgent(
-        memory_agent_code="agent-a",
-        chat_model=MockChatModel(responses=["Hello"]),
-        resource_manager=manager,
-        executor_info={"executor": "alice"},
-        thread_id="session-1",
+        chat_model=MockChatModel(responses=["No memory."]),
+        resource_manager=unprivileged,
+        executor_info={"executor": "bob"},
+        thread_id="session-denied",
         agent_info={"memory_settings": {"enabled": True}},
     )
-    messages = [HumanMessage(content="Hi", id="u-1")]
-    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs(executor="other-user"))
-    result = graph.invoke({"messages": messages}, config)
-    assert result["messages"][-1].content == "Hello"
-    manager.memory_schemas.assert_called_once_with(username="alice", agent_code="agent-a", timeout=2)
-    manager.complete_memory_round.assert_called_once()
-    assert manager.complete_memory_round.call_args.kwargs["username"] == "alice"
-
-
-def test_standard_chat_still_answers_before_platform_deployment(manager):
-    manager.memory_schemas.side_effect = ConnectionError("not deployed")
-    agent = ChatCompletionAgent(
-        memory_agent_code="agent-a",
-        chat_model=MockChatModel(responses=["Hello"]),
-        resource_manager=manager,
-        executor_info={"executor": "alice"},
-        thread_id="s",
-        agent_info={"memory_settings": {"enabled": True}},
-    )
-    messages = [HumanMessage(content="Hi", id="u-1")]
+    messages = [HumanMessage(id="u-1", content="Hello")]
     graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
-    assert graph.invoke({"messages": messages}, config)["messages"][-1].content == "Hello"
-    manager.complete_memory_round.assert_not_called()
+    node_names = set(graph.get_graph().nodes.keys())
+    assert "memory_prepare" not in node_names
+    assert "memory_complete" not in node_names
+    assert graph.invoke({"messages": messages}, config)["messages"][-1].content == "No memory."
+    unprivileged.memory_request.assert_not_called()
 
 
-@pytest.mark.parametrize("enabled", [False, None])
-def test_disabled_agent_skips_tools_and_snapshot_upload(manager, enabled):
-    manager.memory_schemas.return_value["enabled"] = enabled
-    assert make_runtime(manager) is None
-    manager.memory_tool.assert_not_called()
-    manager.complete_memory_round.assert_not_called()
-
-
-@pytest.mark.parametrize("agent_code", ["", None, "   "])
-def test_missing_agent_skips_memory_discovery(manager, agent_code):
-    assert personal_memory(manager, "alice", "s", [], [], agent_code=agent_code) is None
-    manager.memory_schemas.assert_not_called()
-
-
-def test_discovery_cannot_switch_agent_identity(manager):
-    manager.memory_schemas.return_value["agent_code"] = "agent-b"
-    assert make_runtime(manager) is None
-    manager.complete_memory_round.assert_not_called()
-
-
-def test_runtime_keeps_only_current_round_without_configuration_version(manager):
-    history = [
-        {"id": "old", "role": "user", "content": "Old", "created_at": "2026-10-01T08:00:00Z"},
-        {"id": "new", "role": "user", "content": "New", "created_at": "2026-10-09T08:00:00Z"},
-    ]
-    runtime = personal_memory(manager, "alice", "s", history, [], agent_code="agent-a")
-    runtime.complete({"messages": [AIMessage(content="Answer", id="a")]}, {})
-    payload = manager.complete_memory_round.call_args.args[0]
-    assert payload["agent_code"] == "agent-a" and "version" not in payload
-    assert [message["message_id"] for message in payload["context"]["messages"]] == ["new", "a"]
-    assert "agent_code" not in payload["context"]
-
-
-@pytest.fixture
-def real_input_agent(manager, monkeypatch):
-    history = [
-        ChatPrompt(id="old", role="user", content="Old", created_at="2026-10-01T00:00:00Z"),
-        ChatPrompt(id="unknown-time", role="user", content="Undated old history"),
-    ]
-    agent = ChatCompletionAgent(
-        chat_history=history,
-        event_handler=MagicMock(spec=BaseSessionWriter),
-        memory_agent_code="agent-a",
-        chat_model=MockChatModel(responses=["Understood."]),
-        resource_manager=manager,
-        executor_info={"executor": "alice"},
-        thread_id="s",
-        agent_info={"memory_settings": {"enabled": True}},
-    )
-    monkeypatch.setattr(ChatCompletionAgent, "_dispatch_custom", lambda *args: None)
-    return agent
-
-
-def test_real_chat_input_keeps_identity_and_time_after_activation(manager, real_input_agent):
-    agent = real_input_agent
-    before = datetime.now(timezone.utc)
-    agent._prepare_pre_run_history(ExecuteKwargs(input="I prefer Python"))
-    current = agent.chat_history[-1]
-    assert current.id and before <= datetime.fromisoformat(current.created_at) <= datetime.now(timezone.utc)
-    messages = convert_chat_history_to_messages(
-        agent.chat_history,
-        model_context_options=None,
-        model_name="",
-        agent_info=None,
-        generating_keyword=None,
-        files=[],
-        support_vision=False,
-    )
-    assert messages[-1].id == current.id
-    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
-    graph.invoke({"messages": messages}, config)
-    payload = manager.complete_memory_round.call_args.args[0]
-    records = payload["context"]["messages"]
-    assert [(item["role"], item["text"]) for item in records] == [
-        ("user", "I prefer Python"),
-        ("assistant", "Understood."),
-    ]
-    assert records[0]["message_id"] == current.id
-    assert records[0]["timestamp"] == current.created_at
-    assert "version" not in payload
-    assert "created_at" not in agent.chat_history[1].model_dump()
-
-
-def test_current_input_snapshot_is_stable_across_repeated_completion(manager):
-    history = [ChatPrompt(id="u", role="user", content="Hi", created_at="2026-10-09T00:00:00Z")]
-    runtime = personal_memory(
-        manager, "alice", "s", history, [HumanMessage(content="Hi", id="u")], agent_code="agent-a"
-    )
-    state = {"messages": [AIMessage(content="Hello", id="a")]}
-    runtime.complete(state, {})
-    first = manager.complete_memory_round.call_args.args[0]
-    runtime.complete(state, {})
-    assert manager.complete_memory_round.call_args.args[0] == first
-    assert [item["message_id"] for item in first["context"]["messages"]] == ["u", "a"]
-
-
-def test_history_skips_non_evidence_and_keeps_stable_fallback_id():
-    history = [
-        None,
-        {"role": "system", "content": "Secret"},
-        {"role": "user", "content": []},
-        {"role": "user", "content": ""},
-        {"role": "assistant", "content": "Tool", "builtin_property": {"tool_calls": [{}]}},
-        {"role": "user", "content": "Hi"},
-    ]
-    snapshot = completed_history(history, "s")
-    assert len(snapshot) == 1 and snapshot[0]["text"] == "Hi"
-    assert snapshot == completed_history(history, "s")
-    assert session_date([None, {"created_at": "invalid"}, {"timestamp": "2026-10-09T12:00:00Z"}]) == "2026-10-09"
-    assert session_date([None, {}]) == datetime.now(timezone.utc).date().isoformat()
+def test_missing_transport_seam_or_identity_returns_none():
+    enabled = {"enabled": True}
+    assert automatic_memory(object(), "alice", "s", [], [], agent_code="agent-a", memory_settings=enabled) is None
+    mgr = make_memory_manager()
+    assert automatic_memory(mgr, "", "s", [], [], agent_code="agent-a", memory_settings=enabled) is None
+    assert automatic_memory(mgr, "alice", "", [], [], agent_code="agent-a", memory_settings=enabled) is None
+    assert automatic_memory(mgr, "alice", "s", [], [], agent_code="", memory_settings=enabled) is None
 
 
 @pytest.mark.parametrize(
-    "messages",
+    "bad_settings",
     [
-        [SystemMessage(content="System", id="system")],
-        [HumanMessage(content="Missing ID")],
-        [HumanMessage(content=[{"type": "text", "text": "Multimodal"}], id="u")],
-        [AIMessage(content="Partial", id="a", response_metadata={"finish_reason": "length"})],
-        [AIMessage(content="", id="a", tool_calls=[{"name": "tool", "args": {}, "id": "call"}])],
+        {"enabled": True, "max_memories": 0},
+        {"enabled": True, "max_memories": True},
+        {"enabled": True, "max_profiles": 0},
+        {"enabled": True, "max_query_chars": -10},
+        {"enabled": True, "max_context_chars": -1},
     ],
 )
-def test_visible_non_evidence_is_not_added(manager, messages):
-    runtime = personal_memory(manager, "alice", "s", [], messages, agent_code="agent-a")
-    assert runtime.context({})[1]["messages"] == []
+def test_invalid_agent_limits_degrade_to_none(manager, bad_settings):
+    assert automatic_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=bad_settings) is None
 
 
-def test_incompatible_manager_skips_discovery(manager):
-    manager.complete_memory_round = None
-    assert make_runtime(manager) is None
-    manager.memory_schemas.assert_not_called()
-
-
-@pytest.mark.parametrize("manager_value,session_id", [(None, "s"), (object(), "")])
-def test_missing_manager_or_session_skips_memory(manager_value, session_id):
-    assert personal_memory(manager_value, "alice", session_id, [], [], agent_code="agent-a") is None
-
-
-def test_disabled_host_configuration_does_not_suppress_other_enabled_configuration(manager):
-    assert (
-        personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": False}) is None
-    )
-    manager.memory_schemas.assert_not_called()
-    runtime = personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True})
-    assert runtime is not None
-    assert "version" not in manager.memory_schemas.call_args.kwargs
-
-
-def test_configuration_edit_is_visible_on_next_request(manager):
-    configuration = {"enabled": False}
-    assert personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=configuration) is None
-    configuration["enabled"] = True
-    assert (
-        personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=configuration) is not None
-    )
-    manager.memory_schemas.assert_called_once()
-
-
-def test_runtime_uses_schema_without_configuration_version(manager):
-    runtime = personal_memory(manager, "alice", "s", [], [], agent_code="agent-a")
-    _, context = runtime.context({})
-    payload = runtime.scoped_payload(context, {}, {})
-    assert "version" not in payload and "version" not in payload["context"]
-    assert payload["context"] == {key: value for key, value in context.items() if key != "agent_code"}
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_real_chat_uses_loaded_memory_configuration(manager, real_input_agent, enabled):
-    real_input_agent.agent_info = {"memory_settings": {"enabled": enabled}}
-    messages = [HumanMessage(content="Hi", id="u-1")]
-    graph, config = real_input_agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
-    graph.invoke({"messages": messages}, config)
-    assert manager.memory_schemas.called is enabled
-    assert manager.complete_memory_round.called is enabled
-
-
-def test_admitted_runtime_finishes_after_configuration_disable(manager):
-    configuration = {"enabled": True}
-    runtime = personal_memory(
+def test_agent_memory_settings_limits_apply_and_clamp_to_backend_schema(manager):
+    runtime = automatic_memory(
         manager,
         "alice",
         "s",
         [],
-        [HumanMessage(id="u", content="Hi")],
+        [HumanMessage(id="u-1", content="Remember my environment")],
         agent_code="agent-a",
-        memory_settings=configuration,
+        memory_settings={
+            "enabled": True,
+            "max_memories": 2,
+            "max_profiles": 999,
+            "max_query_chars": 9999,
+            "max_context_chars": 120,
+        },
     )
-    configuration["enabled"] = False
-    assert personal_memory(manager, "alice", "s", [], [], agent_code="agent-a", memory_settings=configuration) is None
-    runtime.complete({"messages": [AIMessage(id="a", content="Hello")]}, {})
-    manager.complete_memory_round.assert_called_once()
-    manager.memory_schemas.assert_called_once()
+    assert runtime is not None
+    assert runtime.write_timeout == 15.0
+    assert runtime.reference_timeout == 2.0
+    assert runtime.max_memories == 2
+    assert runtime.max_profiles == 50
+    assert runtime.max_query_chars == 2000
+    _, ctx = runtime.context({})
+    assert "session_date" not in ctx
+    state = {"messages": [HumanMessage(id="u-1", content="Remember my environment")]}
+    state.update(runtime.prepare(state, {}))
+    prepared = runtime.prepared_context(state, {})
+    assert prepared is not None
+    assert len(prepared["hits"]) == 2
+
+    # 超出服务端上限的 max_memories 也会被限幅到 50
+    clamped = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "max_memories": 500},
+    )
+    assert clamped is not None
+    assert clamped.max_memories == 50
+
+
+def test_chat_completion_agent_wires_memory_end_to_end_and_degrades_on_failure(manager):
+    agent = ChatCompletionAgent(
+        memory_agent_code="agent-a",
+        chat_model=MockChatModel(responses=["Done."]),
+        resource_manager=manager,
+        executor_info={"executor": "alice"},
+        thread_id="session-1",
+        agent_info={"memory_settings": {"enabled": True}},
+    )
+    messages = [HumanMessage(id="u-1", content="Save this")]
+    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
+    result = graph.invoke({"messages": messages}, config)
+    assert result["messages"][-1].content == "Done."
+    assert [m["role"] for m in ingested_messages(manager)] == ["user", "assistant"]
+
+    # 远端故障时 best-effort 降级，普通对话不受阻断
+    broken = make_memory_manager()
+    broken.memory_request.side_effect = ConnectionError("service down")
+    agent_broken = ChatCompletionAgent(
+        memory_agent_code="agent-a",
+        chat_model=MockChatModel(responses=["Still works."]),
+        resource_manager=broken,
+        executor_info={"executor": "alice"},
+        thread_id="session-2",
+        agent_info={"memory_settings": {"enabled": True}},
+    )
+    graph2, config2 = agent_broken._get_agent(messages, execute_kwargs=ExecuteKwargs())
+    assert graph2.invoke({"messages": messages}, config2)["messages"][-1].content == "Still works."
+
+
+def test_completed_history_and_session_date_filtering():
+    history = [
+        {"id": 1, "role": "user", "content": "Hello", "created_at": "2026-10-20T08:00:00Z"},
+        {
+            "id": 2,
+            "role": "assistant",
+            "content": "Completed answer",
+            "status": "complete",
+            "created_at": "2026-10-20T08:01:00Z",
+        },
+        {
+            "id": 3,
+            "role": "assistant",
+            "content": "Draft incomplete",
+            "status": "loading",
+            "created_at": "2026-10-20T08:02:00Z",
+        },
+    ]
+    assert session_date(history) == "2026-10-20"
+    assert session_date([]) == datetime.now(timezone.utc).date().isoformat()
+    restored = completed_history(history, "session-1")
+    assert [item["role"] for item in restored] == ["user", "assistant"]
+    assert restored[1]["text"] == "Completed answer"
+
+
+def test_automatic_memory_reference_audit_defaults_and_overrides(manager, monkeypatch):
+    """默认关闭引用审计，缺省回退至全局配置，显式 memory_settings 优先覆盖。"""
+    # 默认配置为 False
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT", False)
+    default_runtime = automatic_memory(
+        manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
+    )
+    assert default_runtime is not None
+    assert default_runtime.enable_reference_audit is False
+
+    # memory_settings 显式开启覆盖全局 False
+    explicit_on = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "enable_reference_audit": True},
+    )
+    assert explicit_on is not None
+    assert explicit_on.enable_reference_audit is True
+
+    # 全局配置为 True 或布尔字符串时，缺省继承为 True，但显式 False 可强制关闭
+    monkeypatch.setitem(settings._resolved, "BKAI_MEMORY_V1_ENABLE_REFERENCE_AUDIT", "yes")
+    inherited_on = automatic_memory(
+        manager, "alice", "s", [], [], agent_code="agent-a", memory_settings={"enabled": True}
+    )
+    assert inherited_on is not None
+    assert inherited_on.enable_reference_audit is True
+
+    explicit_off = automatic_memory(
+        manager,
+        "alice",
+        "s",
+        [],
+        [],
+        agent_code="agent-a",
+        memory_settings={"enabled": True, "enable_reference_audit": False},
+    )
+    assert explicit_off is not None
+    assert explicit_off.enable_reference_audit is False
+
+    # 非法布尔值安全降级返回 None
+    assert (
+        automatic_memory(
+            manager,
+            "alice",
+            "s",
+            [],
+            [],
+            agent_code="agent-a",
+            memory_settings={"enabled": True, "enable_reference_audit": "not-a-bool"},
+        )
+        is None
+    )
+
+
+def test_host_memory_scopes_isolate_snapshots_prepared_state_and_cooldown():
+    class Manager(BaseResourceManager):
+        def __init__(self, scope):
+            self.tenant_id = "t"
+            self.memory_cache_scope = scope
+
+        def memory_request(self, method, subpath, **kwargs):
+            if self.memory_cache_scope == "unavailable":
+                raise RuntimeError("暂时不可用")
+            return {"catalog_text": self.memory_cache_scope} if subpath == "context" else {"items": []}
+
+    state = {"messages": [HumanMessage(id="m", content="列出偏好")]}
+
+    def runtime(scope):
+        return automatic_memory(Manager(scope), "alice", "s", [], [], agent_code="a", memory_settings={"enabled": True})
+
+    reset_memory_runtime_caches()
+    try:
+        assert not runtime("unavailable").prepare(state)["memory"]["scope"]
+        preview = runtime("preview")
+        prepared = preview.prepare(state)
+        assert prepared["memory"]["catalog_text"] == "preview"
+        live = runtime("live")
+        assert live.prepared_context({**state, **prepared}) is None
+        assert live.prepare(state)["memory"]["catalog_text"] == "live"
+        assert runtime("preview").prepared_context({**state, **prepared})["catalog_text"] == "preview"
+    finally:
+        reset_memory_runtime_caches()
+
+
+def test_stateless_http_turns_share_frozen_l0_and_cooldown_across_resource_manager_instances():
+    """模拟生产多轮无状态 HTTP 对话：每轮新建 BaseResourceManager 子类实例，仍跨轮复用 Turn-0 L0 与故障冷却。"""
+    context_calls: list[str] = []
+    search_calls: list[str] = []
+    profiles_state = [
+        {"memory_id": "p-1", "memory_type": "user_profile", "summary": "初始画像", "source_label": "空间画像"}
+    ]
+    fail_mode = {"context": False}
+
+    class _StatelessHttpManager(BaseResourceManager):
+        def __init__(self) -> None:
+            self.tenant_id = "tenant-prod"
+
+        def memory_enabled_for_user(self, username: str) -> bool:
+            return bool(username)
+
+        def memory_request(self, method: str, subpath: str, *, username: str, agent_code: str = "", payload=None, **kw):
+            del method, username, agent_code, payload, kw
+            if subpath == "context":
+                context_calls.append("context")
+                if fail_mode["context"]:
+                    raise RuntimeError("503 down")
+                return {"profiles": list(profiles_state), "catalog_text": "- 目录 A"}
+            if subpath == "search":
+                search_calls.append("search")
+                return {"items": []}
+            return {}
+
+    reset_memory_runtime_caches()
+    try:
+        # Turn 0（HTTP 请求 1）：首次拉取并冻结 L0
+        rt0 = automatic_memory(
+            _StatelessHttpManager(),
+            "alice",
+            "http-sess-1",
+            [],
+            [HumanMessage(id="u-1", content="第一轮")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt0 is not None
+        res0 = rt0.prepare({"messages": [HumanMessage(id="u-1", content="第一轮")]}, {})
+        assert res0["memory"]["profiles"][0]["summary"] == "初始画像"
+        assert len(context_calls) == 1
+        assert len(search_calls) == 1
+
+        # 服务端画像中途变更；Turn 1（HTTP 请求 2，全新 Manager + MemoryRuntime）必须命中冻结快照且不再调用 context
+        profiles_state[0] = {
+            "memory_id": "p-2",
+            "memory_type": "user_profile",
+            "summary": "中途变更画像",
+            "source_label": "空间画像",
+        }
+        rt1 = automatic_memory(
+            _StatelessHttpManager(),
+            "alice",
+            "http-sess-1",
+            [],
+            [HumanMessage(id="u-2", content="第二轮")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt1 is not None
+        res1 = rt1.prepare({"messages": [HumanMessage(id="u-2", content="第二轮")]}, {})
+        assert res1["memory"]["profiles"][0]["summary"] == "初始画像"
+        assert len(context_calls) == 1
+        assert len(search_calls) == 2
+
+        # 故障冷却同样跨无状态 HTTP 请求生效（新用户/会话首次 503 后，第二次新请求不再重打 context）
+        fail_mode["context"] = True
+        rt_err1 = automatic_memory(
+            _StatelessHttpManager(),
+            "bob",
+            "http-sess-err",
+            [],
+            [HumanMessage(id="u-e1", content="问")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt_err1 is not None
+        rt_err1.prepare({"messages": [HumanMessage(id="u-e1", content="问")]}, {})
+        calls_after_err = len(context_calls)
+        assert calls_after_err == 2
+
+        rt_err2 = automatic_memory(
+            _StatelessHttpManager(),
+            "bob",
+            "http-sess-err",
+            [],
+            [HumanMessage(id="u-e2", content="再问")],
+            agent_code="agent-prod",
+            memory_settings={"enabled": True},
+        )
+        assert rt_err2 is not None
+        rt_err2.prepare({"messages": [HumanMessage(id="u-e2", content="再问")]}, {})
+        assert len(context_calls) == calls_after_err
+    finally:
+        reset_memory_runtime_caches()
+
+
+def test_team_directory_is_reloaded_after_access_changes():
+    class Manager(BaseResourceManager):
+        def __init__(self):
+            self.tenant_id = "tenant"
+            self.app_code = "helper"
+            self.catalog = "团队目录"
+
+        def memory_request(self, method, subpath, **kwargs):
+            if subpath == "context":
+                return {"catalog_text": self.catalog, "cacheable": False}
+            return {"items": []}
+
+    manager = Manager()
+    state = {"messages": [HumanMessage(id="grant", content="查资料")]}
+
+    def build():
+        return automatic_memory(
+            manager, "alice", "grant", [], [], agent_code="helper", memory_settings={"enabled": True}
+        )
+
+    runtime = build()
+    prepared = {**state, **runtime.prepare(state)}
+    assert runtime.prepared_context(prepared)["catalog_text"] == "团队目录"
+    manager.catalog = ""
+    assert build().prepared_context(prepared) is None
+    assert runtime.prepare(state)["memory"]["catalog_text"] == ""
+    assert runtime.prepared_context(prepared) is None
+    assert build().prepare(state)["memory"]["catalog_text"] == ""
+
+
+def test_independent_read_save_and_learning(manager):
+    def runtime(**settings):
+        return automatic_memory(manager, "alice", "s", [], [], agent_code="a", memory_settings=settings)
+
+    reader = runtime(enabled=False, can_read=True)
+    assert {tool.name for tool in reader.make_tools()} == {"memory_read", "memory_search"}
+    assert not reader.allow_auto_write
+    reader.complete({"messages": [HumanMessage(id="question", content="你好"), AIMessage(id="answer", content="你好")]})
+    manager.memory_request.assert_not_called()
+    writer = runtime(enabled=True, can_read=False, can_save=True, allow_auto_write=False)
+    assert [tool.name for tool in writer.make_tools()] == ["memory_save"]
+    assert not writer.allow_auto_write
+    writer.prepare({})
+    manager.memory_request.assert_not_called()
+
+
+def test_chat_uses_published_memory_revision_for_reads_and_learning(manager):
+    agent = ChatCompletionAgent(
+        memory_agent_code="helper",
+        chat_model=MockChatModel(responses=["已完成"]),
+        resource_manager=manager,
+        executor_info={"executor": "alice"},
+        thread_id="revision",
+        agent_info={"memory_settings": {"enabled": True, "max_memories": 7}, "memory_revision": "helper:3"},
+    )
+    messages = [HumanMessage(id="request", content="记住我的偏好")]
+    graph, config = agent._get_agent(messages, execute_kwargs=ExecuteKwargs())
+    graph.invoke({"messages": messages}, config)
+    requests = {c.args[1]: c.kwargs for c in manager.memory_request.call_args_list}
+    assert {"context", "search", "sessions/rounds"} <= requests.keys()
+    assert requests["search"]["payload"]["top_k"] == 7
+    assert all(req["headers"] == {"X-Memory-Revision": "helper:3"} for req in requests.values())
+
+
+@pytest.mark.parametrize("revision", ["helper:2", "helper:3", "helper:4", "other:3", ""])
+def test_only_same_revision_reuses_prepared_memory(manager, revision):
+    msg = HumanMessage(id="q", content="发布流程")
+    state = {"messages": [msg]}
+
+    def build(revision):
+        return automatic_memory(
+            manager,
+            "alice",
+            "same",
+            [],
+            [msg],
+            agent_code="helper",
+            memory_settings={"enabled": True},
+            memory_revision=revision,
+        )
+
+    state.update(build("helper:3").prepare(state, {}))
+    assert (build(revision).prepared_context(state, {}) is not None) == (revision == "helper:3")

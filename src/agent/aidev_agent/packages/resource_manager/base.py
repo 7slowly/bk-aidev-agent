@@ -21,6 +21,7 @@ from copy import deepcopy
 from functools import partial
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, List, Optional
+from urllib.parse import unquote
 
 import httpx
 from ag_ui.core import BaseEvent
@@ -55,6 +56,14 @@ if TYPE_CHECKING:
     from aidev_agent.services.messages_handler.producer import ProducerRunner
 
 _logger = getLogger(__name__)
+
+_MEMORY_ALLOWED_HEADERS = frozenset(
+    {"x-request-id", "traceparent", "tracestate", "accept-language", "x-memory-revision"}
+)
+_MEMORY_FORBIDDEN_SUBPATH_ROOTS = frozenset(
+    {"admin", "internal", "api-keys", "buckets", "scopes", "outbox", "team", "dream"}
+)
+_MEMORY_FORBIDDEN_SUBPATH_PREFIXES = frozenset({"catalog/rebuild"})
 
 OBSERVABILITY_REQUEST_TIMEOUT = 3
 DISABLED_OBSERVABILITY_PAYLOAD: dict[str, str | bool] = {
@@ -359,39 +368,102 @@ class BaseResourceManager(abc.ABC):
         return client
 
     @staticmethod
-    def _memory_headers(headers: dict | None) -> dict:
-        """清洗调用方传入的记忆请求头。
-
-        出现 `X-Bkapi-Authorization`（大小写不敏感）时抛 `ValueError`，鉴权只能由资源管理器注入；
-        同时移除 `X-BKAIDEV-USER`，避免调用方覆盖用户身份。
-        """
-        if any(key.lower() == AUTHORIZATION_HEADER.lower() for key in (headers or {})):
+    def _memory_headers(headers: dict | None) -> dict[str, str]:
+        """按严格大小写不敏感白名单清洗记忆请求头，阻断认证、身份与提权头伪造。"""
+        if any(
+            isinstance(key, str) and key.lower() in {AUTHORIZATION_HEADER.lower(), "authorization"}
+            for key in (headers or {})
+        ):
             raise ValueError("Personal-memory authorization must come from the resource manager")
-        return {key: value for key, value in (headers or {}).items() if key.lower() != "x-bkaidev-user"}
+        return {
+            key: str(value)
+            for key, value in (headers or {}).items()
+            if isinstance(key, str) and key.lower() in _MEMORY_ALLOWED_HEADERS
+        }
 
-    def memory_schemas(self, *, username: str, agent_code: str, **kwargs) -> dict:
-        """以用户身份获取智能体的个人记忆策略与工具 schema，返回平台 ``data`` 字段。
+    @staticmethod
+    def _validate_memory_subpath(subpath: str) -> str:
+        """校验记忆子路径，拦截空路径、绝对 URL、路径穿越及高权限管理前缀。"""
+        if not isinstance(subpath, str):
+            raise ValueError("Invalid memory subpath")
+        clean = subpath.lstrip("/")
+        if not clean:
+            raise ValueError("Memory subpath must not be empty")
+        decoded = unquote(unquote(clean))
+        for candidate in (subpath, clean, decoded):
+            if (
+                "://" in candidate
+                or "\\" in candidate
+                or "?" in candidate
+                or "#" in candidate
+                or ".." in candidate
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+            ):
+                raise ValueError("Invalid memory subpath")
+        for candidate in (clean, decoded.lstrip("/")):
+            segments = [seg for seg in candidate.split("/") if seg]
+            if not segments or any(seg in {".", ".."} for seg in segments):
+                raise ValueError("Invalid memory subpath")
+            if (
+                segments[0].lower() in _MEMORY_FORBIDDEN_SUBPATH_ROOTS
+                or "/".join(seg.lower() for seg in segments[:2]) in _MEMORY_FORBIDDEN_SUBPATH_PREFIXES
+            ):
+                raise ValueError("Forbidden memory subpath")
+        return clean
 
-        `agent_code` 为空时抛 `ValueError`；请求头经 `_memory_headers` 清洗，平台请求异常直接抛出。
-        """
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        if not isinstance(agent_code, str) or not agent_code.strip():
-            raise ValueError("Personal memory requires an agent code")
-        return self._memory_client(username).api.memory_schemas(
-            params={"agent_code": agent_code},
-            headers=headers,
-            **kwargs,
-        )["data"]
+    @staticmethod
+    def _unwrap_memory_response(response: Any) -> dict:
+        """兼容平台外层 {result, data} 包装与 Django Ninja 原生字典，失败响应显式抛异常。"""
+        if not isinstance(response, dict):
+            return {}
+        if "result" in response:
+            if not response.get("result"):
+                raise RuntimeError(str(response.get("message") or "Memory request failed"))
+            data = response.get("data")
+            return data if isinstance(data, dict) else {}
+        return response
 
-    def memory_tool(self, payload: dict, *, username: str, **kwargs) -> dict:
-        """以用户身份调用平台记忆工具接口（写入/更新/检索），返回平台 ``data`` 字段；异常直接抛出。"""
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        return self._memory_client(username).api.memory_tool(json=payload, headers=headers, **kwargs)["data"]
+    def memory_request(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        username: str,
+        agent_code: str = "",
+        payload: dict | None = None,
+        headers: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """统一经 APIGW JWT 代理调用独立记忆服务 REST v1。"""
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("Personal memory requires an authenticated username")
+        normalized_method = method.strip().upper()
+        op_map = {
+            "GET": "memory_v1_get",
+            "POST": "memory_v1_post",
+            "PATCH": "memory_v1_patch",
+            "DELETE": "memory_v1_delete",
+        }
+        if normalized_method not in op_map:
+            raise ValueError(f"Unsupported memory HTTP method: {method}")
 
-    def complete_memory_round(self, payload: dict, *, username: str, **kwargs) -> dict:
-        """以用户身份提交一轮完整回答的会话快照与引用记忆 ID，返回平台 ``data`` 字段；异常直接抛出。"""
-        headers = self._memory_headers(kwargs.pop("headers", None))
-        return self._memory_client(username).api.complete_memory_round(json=payload, headers=headers, **kwargs)["data"]
+        clean_subpath = self._validate_memory_subpath(subpath)
+        clean_headers = self._memory_headers(headers)
+        clean_headers["X-Memory-User"] = username.strip()
+        effective_timeout = settings.BKAI_MEMORY_V1_TIMEOUT if timeout is None else timeout
+
+        call_kwargs: dict[str, Any] = {
+            "path_params": {"subpath": clean_subpath},
+            "headers": clean_headers,
+            "timeout": effective_timeout,
+        }
+        if payload is not None:
+            if normalized_method == "GET":
+                call_kwargs["params"] = payload
+            elif normalized_method in {"POST", "PATCH"}:
+                call_kwargs["json"] = payload
+        operation = getattr(self._memory_client(username).api, op_map[normalized_method])
+        return self._unwrap_memory_response(operation(**call_kwargs))
 
     def create_tool_approval(self, payload: dict, *, username: str | None = None, **kwargs) -> dict:
         """创建工具调用审批单。
@@ -538,7 +610,12 @@ class BaseResourceManager(abc.ABC):
         if params:
             kwargs["params"] = params
         client = self.get_client()
-        return client.api.retrieve_agent_config(path_params={"agent_code": agent_code}, **kwargs).get("data", {})
+        data = client.api.retrieve_agent_config(path_params={"agent_code": agent_code}, **kwargs).get("data", {})
+        # 滚动升级期间，旧平台返回的临时凭据也不能进入智能体配置。
+        if isinstance(data, dict) and "memory_space_grant" in data:
+            data = dict(data)
+            data.pop("memory_space_grant")
+        return data
 
     def get_agent_observability(self, *, username: str, environment: str = "", **kwargs) -> dict:
         """查询当前智能体的消息栏监控观测配置；缺用户或平台异常均 fail-closed。"""
@@ -634,6 +711,8 @@ class BaseResourceManager(abc.ABC):
         ]
         # 构造 agent_info：完整的原始配置字典（不对 otel_info 解码，保持原始数据）
         agent_info = dict(res)
+        if res.get("allowed_access") is False:
+            agent_info["memory_settings"] = {"enabled": False}
 
         # 兼容 related_tools 新协议：可能为 list[str] 或 dict{"tools": [...]}
         # 平台已将 APIGW 来源工具按 tool_type 合并下发到 tools，不再设置独立 apigws 键（唯一入口）。

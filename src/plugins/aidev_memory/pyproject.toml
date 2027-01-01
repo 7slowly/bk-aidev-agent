@@ -1,0 +1,40 @@
+[project]
+name = "aidev-memory-engine"
+version = "0.1.0"
+description = "可独立嵌入的记忆读写、学习、检索和治理引擎"
+readme = "readme.md"
+requires-python = ">=3.11,<4"
+license = {text = "MIT"}
+authors = [{name = "blueking"}]
+dependencies = ["aidev-memory==0.0.1rc3"]
+
+[project.optional-dependencies]
+numpy = ["aidev-memory[numpy]==0.0.1rc3"]
+
+[dependency-groups]
+dev = ["pytest>=8,<9", "ruff>=0.12,<1"]
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["aidev_memory_engine"]
+
+[tool.uv.sources]
+aidev-memory = { index = "tencent-pypi" }
+
+[[tool.uv.index]]
+name = "tencent-pypi"
+url = "https://mirrors.cloud.tencent.com/repository/pypi/tencent_pypi/simple/"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "PIE", "PERF", "SIM"]
+ignore = ["PERF401", "E501"]

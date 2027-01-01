@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -11,11 +10,11 @@ from aidev_agent.core.ag_ui.aidev_agent import AidevAGUIAgent
 from aidev_agent.core.ag_ui.types import AgentInput
 from aidev_agent.core.nodes.model.quality_gate import THINKING_EXHAUSTED_MESSAGE
 from aidev_agent.pydantic_models import ExecuteKwargs
-from aidev_agent.services.agent import memory as memory_module
 from aidev_agent.services.agent.chat import ChatCompletionAgent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from tests.services.agent.memory_runtime import ingested_messages, make_memory_manager
 
 
 class CountingReasoningModel(FakeMessagesListChatModel):
@@ -31,18 +30,10 @@ class CountingReasoningModel(FakeMessagesListChatModel):
 
 
 @pytest.fixture
-def budget_agent(agent_enabled, user_allowed, monkeypatch):
-    monkeypatch.setattr(memory_module, "_policy_suppressed_until", {})
-    manager = MagicMock()
-    manager.memory_schemas.return_value = {
-        "enabled": user_allowed,
-        "agent_code": "budget-agent",
-        "schemas": [
-            {"function": {"name": name, "description": "Memory", "parameters": {"type": "object", "properties": {}}}}
-            for name in ("memory_write", "memory_update", "memory_search")
-        ],
-    }
-    manager.memory_search.return_value = {"memories": []}
+def budget_agent(agent_enabled, user_allowed):
+    manager = make_memory_manager()
+    if not user_allowed:
+        manager.memory_request.side_effect = PermissionError("memory disabled for user")
     model = CountingReasoningModel(
         responses=[
             AIMessage(
@@ -75,10 +66,13 @@ def test_reasoning_exhaustion_makes_one_model_call_and_never_writes_memory(
     result = asyncio.run(graph.ainvoke(state, config)) if asynchronous else graph.invoke(state, config)
     assert result["messages"][-1].content == THINKING_EXHAUSTED_MESSAGE
     assert model.invocations == 1
-    assert manager.memory_schemas.call_count == int(agent_enabled)
-    manager.memory_write.assert_not_called()
-    manager.memory_update.assert_not_called()
-    manager.complete_memory_round.assert_not_called()
+    assert ingested_messages(manager) == []
+    write_calls = [
+        call
+        for call in manager.memory_request.call_args_list
+        if len(call.args) >= 2 and call.args[1].startswith("records")
+    ]
+    assert write_calls == []
 
 
 @pytest.mark.parametrize("agent_enabled,user_allowed", [(False, True), (True, True)])

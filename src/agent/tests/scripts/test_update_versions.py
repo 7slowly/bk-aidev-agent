@@ -147,6 +147,25 @@ def create_repo_fixture(repo_root: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("name,extra", [("builtin", "[opentelemetry]"), ("remote", "")])
+def test_release_replaces_pinned_agent_source(tmp_path, name, extra):
+    module = load_update_versions_module()
+    create_repo_fixture(tmp_path)
+    template = tmp_path / "template" / name / "{{cookiecutter.project_name}}"
+    package = f"aidev-agent{extra}"
+    files = [template / "pyproject.toml", template / "requirements.txt"]
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        pinned = f"{package} @ git+https://example.invalid/agent.git@abc#subdirectory=src/agent"
+        updated = text.replace(f"{package}==1.1.0b12", pinned).replace(f"{package}==1.1.0b13", pinned)
+        assert pinned in updated
+        path.write_text(updated, encoding="utf-8")
+    module.update_repo_versions(tmp_path, "3.2.0", templates=name)
+    for path in files:
+        result = path.read_text(encoding="utf-8")
+        assert f"{package}==3.2.0" in result and pinned not in result
+
+
 def test_update_repo_versions_updates_all_target_files(tmp_path):
     module = load_update_versions_module()
     repo_root = tmp_path / "repo"

@@ -6,10 +6,12 @@ import time
 from unittest.mock import MagicMock
 
 import pytest
-from aidev_agent.core.tools.memory import PersonalMemoryRuntime
+from langchain_core.messages import AIMessage
+
+from aidev_agent.core.tools.memory import MemoryRuntime
 from aidev_agent.services.agent.memory import completed_history
 from aidev_agent.utils.message_text import strip_think_blocks
-from langchain_core.messages import AIMessage
+from tests.services.agent.memory_runtime import ingested_messages
 
 from .test_memory_native_source import capture, persisted_events, source_manager
 
@@ -122,7 +124,7 @@ def test_visible_literal_survives_current_writer_history_and_reference_audit(pro
     text = ("<think>Discarded private draft</think>\n" if hidden else "") + literal
     events, answer = asyncio.run(capture(text, False, promote))
     rows, manager = persisted_events(events), source_manager()
-    runtime = PersonalMemoryRuntime(
+    runtime = MemoryRuntime(
         lambda _: {
             "username": "alice",
             "agent_code": "agent",
@@ -130,16 +132,15 @@ def test_visible_literal_survives_current_writer_history_and_reference_audit(pro
             "session_date": "2026-10-22",
             "messages": [],
         },
-        manager=manager,
-        schemas=manager.memory_schemas.return_value,
+        transport=manager,
     )
     runtime.complete({"messages": [answer]}, {})
-    current = manager.complete_memory_round.call_args.args[0]["context"]["messages"]
+    current = ingested_messages(manager)
     restored = completed_history(
         [{**row, "builtin_property": row["property"]["builtin_property"]} for row in rows], "s"
     )
     expected = ("\n" if hidden else "") + literal
-    assert restored == current and current[0]["text"] == expected
+    assert [m["text"] for m in restored] == [m["text"] for m in current] and current[0]["text"] == expected
     assert rows[0]["content"] == answer.content.strip()
     audit = MagicMock()
     audit.invoke.return_value = AIMessage(content='{"memory_ids":[]}')
